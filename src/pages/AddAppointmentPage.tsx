@@ -151,10 +151,6 @@ export default function AddAppointmentPage({ onNavigate }: AddAppointmentPagePro
             <div className="w-10 h-10 bg-white rounded-lg flex items-center justify-center">
               <Calendar className="w-5 h-5 text-[#2B6CB0]" />
             </div>
-            <div>
-              <p className="text-xs text-[#5A6B7A]">AVAILABILITY</p>
-              <p className="font-semibold text-[#1A202C]">12 Slots Open Today</p>
-            </div>
           </div>
         </div>
       </div>

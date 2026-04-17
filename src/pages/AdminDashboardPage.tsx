@@ -37,7 +37,7 @@ import {
 } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
-import { Checkbox } from '@/components/ui/checkbox';
+import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
 import { Switch } from '@/components/ui/switch';
 import { toast } from 'sonner';
 import { apiJson } from '@/lib/api';
@@ -63,6 +63,8 @@ interface AdminUserRow {
   email: string;
   name: string;
   isAdmin: boolean;
+  isVet?: boolean;
+  vetLicenseId?: string;
   isActive: boolean;
   petCount: number;
   createdAt: string;
@@ -190,6 +192,8 @@ interface ReportSummary {
   missedVaccinations: number;
 }
 
+type UserRoleChoice = 'owner' | 'admin' | 'vet';
+
 interface AdminDashboardPageProps {
   onNavigate: (view: ViewType) => void;
   currentUserId: string;
@@ -216,12 +220,14 @@ export default function AdminDashboardPage({ onNavigate, currentUserId }: AdminD
   const [addName, setAddName] = useState('');
   const [addEmail, setAddEmail] = useState('');
   const [addPassword, setAddPassword] = useState('');
-  const [addIsAdmin, setAddIsAdmin] = useState(false);
+  const [addRole, setAddRole] = useState<UserRoleChoice>('owner');
+  const [addVetLicense, setAddVetLicense] = useState('');
 
   const [editUser, setEditUser] = useState<AdminUserRow | null>(null);
   const [editName, setEditName] = useState('');
   const [editEmail, setEditEmail] = useState('');
-  const [editIsAdmin, setEditIsAdmin] = useState(false);
+  const [editRole, setEditRole] = useState<UserRoleChoice>('owner');
+  const [editVetLicense, setEditVetLicense] = useState('');
   const [editIsActive, setEditIsActive] = useState(true);
 
   const [resetUser, setResetUser] = useState<AdminUserRow | null>(null);
@@ -314,7 +320,9 @@ export default function AdminDashboardPage({ onNavigate, currentUserId }: AdminD
           name: addName,
           email: addEmail,
           password: addPassword,
-          isAdmin: addIsAdmin,
+          isAdmin: addRole === 'admin',
+          isVet: addRole === 'vet',
+          vetLicenseId: addVetLicense.trim() || undefined,
         }),
       });
       toast.success('User created');
@@ -322,7 +330,8 @@ export default function AdminDashboardPage({ onNavigate, currentUserId }: AdminD
       setAddName('');
       setAddEmail('');
       setAddPassword('');
-      setAddIsAdmin(false);
+      setAddRole('owner');
+      setAddVetLicense('');
       loadAll();
     } catch (e) {
       toast.error('Could not create user', { description: String(e) });
@@ -333,7 +342,8 @@ export default function AdminDashboardPage({ onNavigate, currentUserId }: AdminD
     setEditUser(row);
     setEditName(row.name);
     setEditEmail(row.email);
-    setEditIsAdmin(row.isAdmin);
+    setEditRole(row.isAdmin ? 'admin' : row.isVet ? 'vet' : 'owner');
+    setEditVetLicense(row.vetLicenseId || '');
     setEditIsActive(row.isActive);
   };
 
@@ -345,7 +355,9 @@ export default function AdminDashboardPage({ onNavigate, currentUserId }: AdminD
         body: JSON.stringify({
           name: editName,
           email: editEmail,
-          isAdmin: editIsAdmin,
+          isAdmin: editRole === 'admin',
+          isVet: editRole === 'vet',
+          vetLicenseId: editVetLicense.trim() || null,
           isActive: editIsActive,
         }),
       });
@@ -441,17 +453,6 @@ export default function AdminDashboardPage({ onNavigate, currentUserId }: AdminD
       loadAll();
     } catch (e) {
       toast.error('Could not update pet', { description: String(e) });
-    }
-  };
-
-  const deletePet = async (row: AdminPetRow) => {
-    if (!confirm(`Delete pet “${row.name}” (${row.ownerEmail || 'unknown owner'})?`)) return;
-    try {
-      await apiJson(`/api/pets/${row.id}`, { method: 'DELETE' });
-      toast.success('Pet removed');
-      loadAll();
-    } catch (e) {
-      toast.error('Could not delete pet', { description: String(e) });
     }
   };
 
@@ -643,7 +644,14 @@ export default function AdminDashboardPage({ onNavigate, currentUserId }: AdminD
             <Button
               type="button"
               className="bg-[#1A202C] hover:bg-[#2D3748]"
-              onClick={() => setAddUserOpen(true)}
+              onClick={() => {
+                setAddName('');
+                setAddEmail('');
+                setAddPassword('');
+                setAddRole('owner');
+                setAddVetLicense('');
+                setAddUserOpen(true);
+              }}
             >
               <Plus className="w-4 h-4 mr-1" />
               Add user
@@ -674,7 +682,9 @@ export default function AdminDashboardPage({ onNavigate, currentUserId }: AdminD
                     <TableRow key={u.id} className="border-[#D6E3F0]">
                       <TableCell className="font-medium text-[#1A202C]">{u.name}</TableCell>
                       <TableCell className="text-[#5A6B7A]">{u.email}</TableCell>
-                      <TableCell>{u.isAdmin ? 'Admin' : 'User'}</TableCell>
+                      <TableCell>
+                        {u.isAdmin ? 'Admin' : u.isVet ? 'Veterinarian' : 'Owner'}
+                      </TableCell>
                       <TableCell>
                         <Switch
                           checked={u.isActive}
@@ -725,7 +735,7 @@ export default function AdminDashboardPage({ onNavigate, currentUserId }: AdminD
             <CardHeader>
               <CardTitle className="text-lg">Pet &amp; data oversight</CardTitle>
               <CardDescription>
-                All pets system-wide. Edit core profile fields (limited); delete removes the pet and related rows.
+                All pets system-wide. Edit core profile fields (limited). Pet removal is only available to each owner from their My Pets page.
               </CardDescription>
             </CardHeader>
             <CardContent className="overflow-x-auto">
@@ -754,16 +764,6 @@ export default function AdminDashboardPage({ onNavigate, currentUserId }: AdminD
                         <Button type="button" variant="outline" size="sm" onClick={() => openEditPet(p)}>
                           <Pencil className="w-4 h-4 mr-1" />
                           Edit
-                        </Button>
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="sm"
-                          className="text-red-600 border-red-200 hover:bg-red-50"
-                          onClick={() => deletePet(p)}
-                        >
-                          <Trash2 className="w-4 h-4 mr-1" />
-                          Delete
                         </Button>
                       </TableCell>
                     </TableRow>
@@ -1168,11 +1168,23 @@ export default function AdminDashboardPage({ onNavigate, currentUserId }: AdminD
         </TabsContent>
       </Tabs>
 
-      <Dialog open={addUserOpen} onOpenChange={setAddUserOpen}>
+      <Dialog
+        open={addUserOpen}
+        onOpenChange={(open) => {
+          setAddUserOpen(open);
+          if (open) {
+            setAddName('');
+            setAddEmail('');
+            setAddPassword('');
+            setAddRole('owner');
+            setAddVetLicense('');
+          }
+        }}
+      >
         <DialogContent>
           <DialogHeader>
             <DialogTitle>Add user</DialogTitle>
-            <DialogDescription>Create a pet owner or admin account.</DialogDescription>
+            <DialogDescription>Create a pet owner, administrator, or veterinarian account.</DialogDescription>
           </DialogHeader>
           <div className="grid gap-3 py-2">
             <div className="space-y-2">
@@ -1192,9 +1204,41 @@ export default function AdminDashboardPage({ onNavigate, currentUserId }: AdminD
                 onChange={(e) => setAddPassword(e.target.value)}
               />
             </div>
-            <div className="flex items-center gap-2">
-              <Checkbox id="au-ad" checked={addIsAdmin} onCheckedChange={(c) => setAddIsAdmin(c === true)} />
-              <Label htmlFor="au-ad">Administrator</Label>
+            <div className="space-y-2">
+              <Label>Role</Label>
+              <RadioGroup
+                value={addRole}
+                onValueChange={(v) => setAddRole(v as UserRoleChoice)}
+                className="grid gap-2"
+              >
+                <div className="flex items-center gap-2">
+                  <RadioGroupItem value="owner" id="au-role-owner" />
+                  <Label htmlFor="au-role-owner" className="font-normal cursor-pointer">
+                    Pet owner (default)
+                  </Label>
+                </div>
+                <div className="flex items-center gap-2">
+                  <RadioGroupItem value="admin" id="au-role-admin" />
+                  <Label htmlFor="au-role-admin" className="font-normal cursor-pointer">
+                    Administrator
+                  </Label>
+                </div>
+                <div className="flex items-center gap-2">
+                  <RadioGroupItem value="vet" id="au-role-vet" />
+                  <Label htmlFor="au-role-vet" className="font-normal cursor-pointer">
+                    Veterinarian
+                  </Label>
+                </div>
+              </RadioGroup>
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="au-lic">Vet license ID (optional)</Label>
+              <Input
+                id="au-lic"
+                value={addVetLicense}
+                onChange={(e) => setAddVetLicense(e.target.value)}
+                placeholder="e.g. PRC-VET-12345"
+              />
             </div>
           </div>
           <DialogFooter>
@@ -1223,14 +1267,42 @@ export default function AdminDashboardPage({ onNavigate, currentUserId }: AdminD
               <Label htmlFor="eu-email">Email</Label>
               <Input id="eu-email" type="email" value={editEmail} onChange={(e) => setEditEmail(e.target.value)} />
             </div>
-            <div className="flex items-center gap-2">
-              <Checkbox
-                id="eu-ad"
-                checked={editIsAdmin}
+            <div className="space-y-2">
+              <Label>Role</Label>
+              <RadioGroup
+                value={editRole}
+                onValueChange={(v) => setEditRole(v as UserRoleChoice)}
+                className="grid gap-2"
                 disabled={editUser?.id === currentUserId}
-                onCheckedChange={(c) => setEditIsAdmin(c === true)}
+              >
+                <div className="flex items-center gap-2">
+                  <RadioGroupItem value="owner" id="eu-role-owner" />
+                  <Label htmlFor="eu-role-owner" className="font-normal cursor-pointer">
+                    Pet owner
+                  </Label>
+                </div>
+                <div className="flex items-center gap-2">
+                  <RadioGroupItem value="admin" id="eu-role-admin" />
+                  <Label htmlFor="eu-role-admin" className="font-normal cursor-pointer">
+                    Administrator
+                  </Label>
+                </div>
+                <div className="flex items-center gap-2">
+                  <RadioGroupItem value="vet" id="eu-role-vet" />
+                  <Label htmlFor="eu-role-vet" className="font-normal cursor-pointer">
+                    Veterinarian
+                  </Label>
+                </div>
+              </RadioGroup>
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="eu-lic">Vet license ID</Label>
+              <Input
+                id="eu-lic"
+                value={editVetLicense}
+                onChange={(e) => setEditVetLicense(e.target.value)}
+                placeholder="Professional license / registration"
               />
-              <Label htmlFor="eu-ad">Administrator</Label>
             </div>
             <div className="flex items-center gap-2">
               <Switch

@@ -8,6 +8,7 @@ import express from "express"
 import mysql from "mysql"
 import { registerDataRoutes } from "./dataRoutes.mjs"
 import { registerAdminRoutes } from "./adminRoutes.mjs"
+import { registerVetRoutes } from "./vetRoutes.mjs"
 
 const app = express()
 const PORT = Number(process.env.PORT) || 3001
@@ -35,6 +36,20 @@ function sha256Hex(value) {
   return crypto.createHash("sha256").update(value, "utf8").digest("hex")
 }
 
+/** MySQL TINYINT often arrives as 0/1 numbers or "0"/"1" strings — never use Boolean("0") (it is true in JS). */
+function mysqlTinynBool(v) {
+  if (v === true || v === 1) return true
+  if (v === false || v === 0) return false
+  if (typeof v === "bigint") return v === 1n
+  if (typeof Buffer !== "undefined" && Buffer.isBuffer?.(v)) return v.length > 0 && v[0] === 1
+  if (v == null) return false
+  const s = String(v).trim().toLowerCase()
+  if (s === "0" || s === "false" || s === "") return false
+  if (s === "1" || s === "true") return true
+  const n = Number(v)
+  return n === 1
+}
+
 function mapUserRow(row) {
   return {
     id: String(row.id),
@@ -42,8 +57,10 @@ function mapUserRow(row) {
     email: row.email,
     avatar: row.avatar_url || undefined,
     bio: row.bio || undefined,
-    isAdmin: Boolean(row.is_admin),
-    isActive: row.is_active == null ? true : Number(row.is_active) !== 0,
+    isAdmin: mysqlTinynBool(row.is_admin),
+    isVet: mysqlTinynBool(row.is_vet),
+    vetLicenseId: row.vet_license_id ? String(row.vet_license_id) : undefined,
+    isActive: row.is_active == null ? true : mysqlTinynBool(row.is_active),
     createdAt: row.created_at,
   }
 }
@@ -72,7 +89,7 @@ async function getUserFromAuthHeader(req) {
   if (!m) return null
   const tokenSha = sha256Hex(m[1].trim())
   const rows = await query(
-    `SELECT u.id, u.email, u.name, u.avatar_url, u.bio, u.created_at, u.is_admin, u.is_active
+    `SELECT u.id, u.email, u.name, u.avatar_url, u.bio, u.created_at, u.is_admin, u.is_active, u.is_vet, u.vet_license_id
      FROM users u
      INNER JOIN auth_sessions s ON s.user_id = u.id
      WHERE s.token_sha256 = ? AND s.expires_at > UTC_TIMESTAMP()
@@ -157,7 +174,7 @@ app.post("/api/auth/register", async (req, res) => {
     }
     const sessionToken = await createSession(userId)
     const rows = await query(
-      "SELECT id, email, name, avatar_url, bio, created_at, is_admin, is_active FROM users WHERE id = ? LIMIT 1",
+      "SELECT id, email, name, avatar_url, bio, created_at, is_admin, is_active, is_vet, vet_license_id FROM users WHERE id = ? LIMIT 1",
       [userId],
     )
     res.status(201).json({
@@ -179,7 +196,7 @@ app.post("/api/auth/login", async (req, res) => {
       return res.status(400).json({ error: "Email and password are required." })
     }
     const rows = await query(
-      "SELECT id, email, name, avatar_url, bio, created_at, password_hash, is_admin, is_active FROM users WHERE email = ? LIMIT 1",
+      "SELECT id, email, name, avatar_url, bio, created_at, password_hash, is_admin, is_active, is_vet, vet_license_id FROM users WHERE email = ? LIMIT 1",
       [email],
     )
     if (!rows.length) {
@@ -235,6 +252,7 @@ app.post("/api/auth/logout", async (req, res) => {
 
 registerDataRoutes(app, { query, getUserFromAuthHeader })
 registerAdminRoutes(app, { query, getUserFromAuthHeader })
+registerVetRoutes(app, { query, getUserFromAuthHeader })
 
 app.listen(PORT, () => {
   console.log(

@@ -174,7 +174,7 @@ export default function RemindersPage({ onNavigate: _onNavigate }: RemindersPage
       <div className="reminders-header flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <div>
           <h1 className="text-2xl font-semibold text-[#1A202C] mb-1">Reminders</h1>
-          <p className="text-[#5A6B7A]">Create reminders for yourself — stored in your database.</p>
+          <p className="text-[#5A6B7A]">Create reminders for yourself.</p>
         </div>
         <div className="flex items-center gap-2">
           <Button type="button" onClick={() => setShowModal(true)} className="bg-[#2B6CB0] text-white rounded-xl">

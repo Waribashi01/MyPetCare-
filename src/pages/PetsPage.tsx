@@ -1,7 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ViewType, Pet } from '@/types';
-import { Plus, Edit2, Trash2, Activity, Moon, Camera } from 'lucide-react';
+import { Plus, Edit2, Trash2, Activity, Moon, Camera, Stethoscope, StickyNote } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { Badge } from '@/components/ui/badge';
+import { Card, CardContent } from '@/components/ui/card';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
+import { Checkbox } from '@/components/ui/checkbox';
 import { gsap } from 'gsap';
 import { ScrollTrigger } from 'gsap/ScrollTrigger';
 import { toast } from 'sonner';
@@ -12,16 +25,37 @@ gsap.registerPlugin(ScrollTrigger);
 
 interface PetsPageProps {
   onNavigate: (view: ViewType) => void;
-  /** Only admins may delete pets (API enforces the same). */
-  isAdmin?: boolean;
 }
 
 const hasPetPhoto = (pet: Pet) => Boolean(pet.photo && String(pet.photo).trim());
 
-export default function PetsPage({ onNavigate, isAdmin }: PetsPageProps) {
+interface VetShareInfo {
+  vetEmail: string;
+  vetName: string;
+  allowMedicalNotes: boolean;
+}
+
+interface OwnerVetHealthNote {
+  id: string;
+  vetName: string;
+  noteKind: string;
+  body: string;
+  createdAt: string;
+}
+
+export default function PetsPage({ onNavigate }: PetsPageProps) {
   const sectionRef = useRef<HTMLDivElement>(null);
   const [pets, setPets] = useState<Pet[]>([]);
   const [loading, setLoading] = useState(true);
+  const [sharePetId, setSharePetId] = useState<string | null>(null);
+  const [sharePetName, setSharePetName] = useState('');
+  const [shareVetEmail, setShareVetEmail] = useState('');
+  const [shareAllowNotes, setShareAllowNotes] = useState(true);
+  const [existingShares, setExistingShares] = useState<VetShareInfo[]>([]);
+  const [notesPetId, setNotesPetId] = useState<string | null>(null);
+  const [notesPetName, setNotesPetName] = useState('');
+  const [ownerVetNotes, setOwnerVetNotes] = useState<OwnerVetHealthNote[]>([]);
+  const [notesLoading, setNotesLoading] = useState(false);
 
   const loadPets = useCallback(async () => {
     try {
@@ -89,6 +123,58 @@ export default function PetsPage({ onNavigate, isAdmin }: PetsPageProps) {
     return () => ctx.revert();
   }, [pets.length]);
 
+  const openVetNotes = async (petId: string, petName: string) => {
+    setNotesPetId(petId);
+    setNotesPetName(petName);
+    setOwnerVetNotes([]);
+    setNotesLoading(true);
+    try {
+      const rows = await apiJson<OwnerVetHealthNote[]>(`/api/pets/${petId}/vet-health-notes`);
+      setOwnerVetNotes(Array.isArray(rows) ? rows : []);
+    } catch (e) {
+      toast.error('Could not load vet notes', { description: String(e) });
+      setNotesPetId(null);
+    } finally {
+      setNotesLoading(false);
+    }
+  };
+
+  const openShare = async (petId: string, petName: string) => {
+    setSharePetId(petId);
+    setSharePetName(petName);
+    setShareVetEmail('');
+    setShareAllowNotes(true);
+    setExistingShares([]);
+    try {
+      const rows = await apiJson<VetShareInfo[]>(`/api/pets/${petId}/vet-shares`);
+      setExistingShares(Array.isArray(rows) ? rows : []);
+    } catch {
+      setExistingShares([]);
+    }
+  };
+
+  const submitShare = async () => {
+    if (!sharePetId || !shareVetEmail.trim()) {
+      toast.error('Enter the veterinarian account email.');
+      return;
+    }
+    try {
+      await apiJson(`/api/pets/${sharePetId}/vet-shares`, {
+        method: 'POST',
+        body: JSON.stringify({
+          vetEmail: shareVetEmail.trim().toLowerCase(),
+          allowMedicalNotes: shareAllowNotes,
+        }),
+      });
+      toast.success('Vet access updated');
+      const rows = await apiJson<VetShareInfo[]>(`/api/pets/${sharePetId}/vet-shares`);
+      setExistingShares(Array.isArray(rows) ? rows : []);
+      setShareVetEmail('');
+    } catch (e) {
+      toast.error('Could not share', { description: String(e) });
+    }
+  };
+
   const handleDeletePet = async (petId: string, petName: string) => {
     if (!confirm(`Are you sure you want to delete ${petName}?`)) return;
     try {
@@ -141,11 +227,6 @@ export default function PetsPage({ onNavigate, isAdmin }: PetsPageProps) {
           <h1 className="text-2xl font-semibold text-[#1A202C] mb-1">My Pets</h1>
           <p className="text-[#5A6B7A]">
           Add your companions here — everything else (records, schedule, vaccines) builds on your pets.
-          {!isAdmin && (
-            <span className="block mt-2 text-xs text-[#5A6B7A]/90">
-              Removing a pet profile is limited to administrators (Admin panel).
-            </span>
-          )}
         </p>
         </div>
         <Button 
@@ -225,7 +306,7 @@ export default function PetsPage({ onNavigate, isAdmin }: PetsPageProps) {
                 </div>
               </div>
 
-              <div className="flex items-center gap-3 pt-4 border-t border-[#D6E3F0]">
+              <div className="flex items-center gap-3 pt-4 border-t border-[#D6E3F0] flex-wrap">
                 <button 
                   type="button"
                   onClick={() => {
@@ -237,16 +318,30 @@ export default function PetsPage({ onNavigate, isAdmin }: PetsPageProps) {
                   <Edit2 className="w-4 h-4" />
                   Edit
                 </button>
-                {isAdmin && (
-                  <button 
-                    type="button"
-                    onClick={() => handleDeletePet(pet.id, pet.name)}
-                    className="flex items-center gap-1.5 text-sm text-[#E53E3E] hover:text-[#c53030] font-medium ml-auto"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                    Delete
-                  </button>
-                )}
+                <button
+                  type="button"
+                  onClick={() => openVetNotes(pet.id, pet.name)}
+                  className="flex items-center gap-1.5 text-sm text-[#7c3aed] hover:text-[#6d28d9] font-medium"
+                >
+                  <StickyNote className="w-4 h-4" />
+                  Vet notes
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openShare(pet.id, pet.name)}
+                  className="flex items-center gap-1.5 text-sm text-[#0d9488] hover:text-[#0f766e] font-medium"
+                >
+                  <Stethoscope className="w-4 h-4" />
+                  Share with vet
+                </button>
+                <button 
+                  type="button"
+                  onClick={() => handleDeletePet(pet.id, pet.name)}
+                  className="flex items-center gap-1.5 text-sm text-[#E53E3E] hover:text-[#c53030] font-medium ml-auto"
+                >
+                  <Trash2 className="w-4 h-4" />
+                  Delete
+                </button>
               </div>
             </div>
           </div>
@@ -269,6 +364,107 @@ export default function PetsPage({ onNavigate, isAdmin }: PetsPageProps) {
           </span>
         </button>
       </div>
+
+      <Dialog
+        open={notesPetId !== null}
+        onOpenChange={(o) => {
+          if (!o) {
+            setNotesPetId(null);
+            setOwnerVetNotes([]);
+          }
+        }}
+      >
+        <DialogContent className="max-w-lg max-h-[85vh] flex flex-col">
+          <DialogHeader>
+            <DialogTitle>Veterinarian health notes</DialogTitle>
+            <DialogDescription>
+              Clinical notes your veterinarians added for {notesPetName}. Share your pet with a vet and enable
+              clinical notes so they can add entries here.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="overflow-y-auto flex-1 min-h-0 py-2 space-y-3 pr-1">
+            {notesLoading && <p className="text-sm text-[#5A6B7A]">Loading…</p>}
+            {!notesLoading &&
+              ownerVetNotes.map((n) => (
+                <Card key={n.id} className="border-[#D6E3F0] shadow-none">
+                  <CardContent className="pt-4 pb-4">
+                    <div className="flex justify-between gap-2 mb-2">
+                      <Badge variant="outline" className="capitalize">
+                        {n.noteKind}
+                      </Badge>
+                      <span className="text-xs text-[#5A6B7A] shrink-0">
+                        {new Date(n.createdAt).toLocaleString()}
+                      </span>
+                    </div>
+                    <p className="text-sm text-[#5A6B7A] mb-1">{n.vetName}</p>
+                    <p className="text-[#1A202C] text-sm whitespace-pre-wrap">{n.body}</p>
+                  </CardContent>
+                </Card>
+              ))}
+            {!notesLoading && !ownerVetNotes.length && (
+              <p className="text-sm text-[#5A6B7A]">No veterinarian notes for this pet yet.</p>
+            )}
+          </div>
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={() => setNotesPetId(null)}>
+              Close
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={sharePetId !== null} onOpenChange={(o) => !o && setSharePetId(null)}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>Share with a veterinarian</DialogTitle>
+            <DialogDescription>
+              Enter the email of a PetCare+ veterinarian account for {sharePetName}. They will only see this pet and
+              cannot delete it.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="grid gap-3 py-2">
+            <div className="space-y-2">
+              <Label htmlFor="vet-email">Vet account email</Label>
+              <Input
+                id="vet-email"
+                type="email"
+                value={shareVetEmail}
+                onChange={(e) => setShareVetEmail(e.target.value)}
+                placeholder="dr.smith@clinic.com"
+              />
+            </div>
+            <div className="flex items-center gap-2">
+              <Checkbox
+                id="vet-notes"
+                checked={shareAllowNotes}
+                onCheckedChange={(c) => setShareAllowNotes(c === true)}
+              />
+              <Label htmlFor="vet-notes">Allow clinical notes from this vet</Label>
+            </div>
+            {existingShares.length > 0 && (
+              <div className="rounded-lg border border-[#D6E3F0] p-3 text-sm">
+                <p className="font-medium text-[#1A202C] mb-2">Currently shared with</p>
+                <ul className="space-y-1 text-[#5A6B7A]">
+                  {existingShares.map((s) => (
+                    <li key={s.vetEmail}>
+                      {s.vetName} ({s.vetEmail})
+                      {s.allowMedicalNotes ? ' · notes on' : ' · notes off'}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </div>
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={() => setSharePetId(null)}>
+              Close
+            </Button>
+            <Button type="button" className="bg-[#0d9488] hover:bg-[#0f766e]" onClick={submitShare}>
+              Add vet access
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

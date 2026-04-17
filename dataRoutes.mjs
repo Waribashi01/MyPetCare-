@@ -441,16 +441,172 @@ export function registerDataRoutes(app, { query, getUserFromAuthHeader }) {
     try {
       const user = await requireUser(req, res)
       if (!user) return
-      if (!user.isAdmin) {
-        return res.status(403).json({ error: "Only administrators can delete pets." })
-      }
-      const rows = await query("SELECT id FROM pets WHERE id = ? LIMIT 1", [req.params.id])
-      if (!rows.length) return res.status(404).json({ error: "Pet not found." })
-      await query("DELETE FROM pets WHERE id = ?", [req.params.id])
+      const pet = await assertPetOwner(req.params.id, user.id)
+      if (!pet) return res.status(404).json({ error: "Pet not found." })
+      await query("DELETE FROM pets WHERE id = ? AND user_id = ?", [req.params.id, user.id])
       res.json({ ok: true })
     } catch (e) {
       console.error(e)
       res.status(500).json({ error: e.message })
+    }
+  })
+
+  // Owner: share pet access with a veterinarian (by vet account email).
+  app.get("/api/pets/:id/vet-shares", async (req, res) => {
+    try {
+      const user = await requireUser(req, res)
+      if (!user) return
+      const pet = await assertPetOwner(req.params.id, user.id)
+      if (!pet) return res.status(404).json({ error: "Pet not found." })
+      const rows = await query(
+        `SELECT s.id, s.vet_user_id, s.allow_medical_notes, s.created_at,
+                u.email AS vet_email, u.name AS vet_name, u.vet_license_id AS vet_license_id
+         FROM pet_vet_shares s
+         INNER JOIN users u ON u.id = s.vet_user_id
+         WHERE s.pet_id = ?
+         ORDER BY s.created_at DESC`,
+        [req.params.id],
+      )
+      res.json(
+        rows.map((r) => ({
+          id: String(r.id),
+          vetUserId: String(r.vet_user_id),
+          vetEmail: r.vet_email,
+          vetName: r.vet_name,
+          vetLicenseId: r.vet_license_id || undefined,
+          allowMedicalNotes: Boolean(r.allow_medical_notes),
+          createdAt: r.created_at,
+        })),
+      )
+    } catch (e) {
+      console.error(e)
+      const status = e.code === "ER_NO_SUCH_TABLE" ? 503 : 500
+      res.status(status).json({ error: e.code === "ER_NO_SUCH_TABLE" ? "Run npm run migrate to enable vet sharing." : e.message })
+    }
+  })
+
+  app.post("/api/pets/:id/vet-shares", async (req, res) => {
+    try {
+      const user = await requireUser(req, res)
+      if (!user) return
+      const petId = String(req.params.id || "")
+      const pet = await assertPetOwner(petId, user.id)
+      if (!pet) return res.status(404).json({ error: "Pet not found." })
+      const vetEmail = String(req.body?.vetEmail || "")
+        .trim()
+        .toLowerCase()
+      const allowMedicalNotes = req.body?.allowMedicalNotes !== false
+      if (!vetEmail) {
+        return res.status(400).json({ error: "vetEmail is required." })
+      }
+      const vets = await query(
+        `SELECT id, email, name FROM users WHERE email = ? AND is_vet = 1 AND (is_active IS NULL OR is_active = 1) LIMIT 1`,
+        [vetEmail],
+      )
+      if (!vets.length) {
+        return res.status(404).json({ error: "No active veterinarian account with that email." })
+      }
+      const vetId = vets[0].id
+      if (String(vetId) === String(user.id)) {
+        return res.status(400).json({ error: "You cannot share a pet with your own account." })
+      }
+      await query(
+        `INSERT INTO pet_vet_shares (pet_id, owner_user_id, vet_user_id, allow_medical_notes)
+         VALUES (?, ?, ?, ?)
+         ON DUPLICATE KEY UPDATE allow_medical_notes = VALUES(allow_medical_notes)`,
+        [petId, user.id, vetId, allowMedicalNotes ? 1 : 0],
+      )
+      await query(
+        `INSERT INTO audit_log (user_id, action, entity_type, entity_id, detail)
+         VALUES (?, 'pet_share_vet', 'pet', ?, ?)`,
+        [user.id, petId, JSON.stringify({ vetEmail, allowMedicalNotes })],
+      )
+      const rows = await query(
+        `SELECT s.id, s.vet_user_id, s.allow_medical_notes, s.created_at,
+                u.email AS vet_email, u.name AS vet_name, u.vet_license_id AS vet_license_id
+         FROM pet_vet_shares s
+         INNER JOIN users u ON u.id = s.vet_user_id
+         WHERE s.pet_id = ? AND s.vet_user_id = ? LIMIT 1`,
+        [petId, vetId],
+      )
+      const r = rows[0]
+      res.status(201).json({
+        id: String(r.id),
+        vetUserId: String(r.vet_user_id),
+        vetEmail: r.vet_email,
+        vetName: r.vet_name,
+        vetLicenseId: r.vet_license_id || undefined,
+        allowMedicalNotes: Boolean(r.allow_medical_notes),
+        createdAt: r.created_at,
+      })
+    } catch (e) {
+      console.error(e)
+      const status = e.code === "ER_NO_SUCH_TABLE" ? 503 : 500
+      res.status(status).json({ error: e.code === "ER_NO_SUCH_TABLE" ? "Run npm run migrate to enable vet sharing." : e.message })
+    }
+  })
+
+  app.delete("/api/pets/:id/vet-shares/:vetUserId", async (req, res) => {
+    try {
+      const user = await requireUser(req, res)
+      if (!user) return
+      const petId = String(req.params.id || "")
+      const vetUserId = String(req.params.vetUserId || "")
+      const pet = await assertPetOwner(petId, user.id)
+      if (!pet) return res.status(404).json({ error: "Pet not found." })
+      const result = await query(
+        `DELETE FROM pet_vet_shares WHERE pet_id = ? AND owner_user_id = ? AND vet_user_id = ?`,
+        [petId, user.id, vetUserId],
+      )
+      const n = Number(result.affectedRows ?? 0)
+      if (!n) return res.status(404).json({ error: "Share not found." })
+      await query(
+        `INSERT INTO audit_log (user_id, action, entity_type, entity_id, detail)
+         VALUES (?, 'pet_unshare_vet', 'pet', ?, ?)`,
+        [user.id, petId, JSON.stringify({ vetUserId })],
+      )
+      res.json({ ok: true })
+    } catch (e) {
+      console.error(e)
+      const status = e.code === "ER_NO_SUCH_TABLE" ? 503 : 500
+      res.status(status).json({ error: e.code === "ER_NO_SUCH_TABLE" ? "Run npm run migrate." : e.message })
+    }
+  })
+
+  // Owner: read clinical notes veterinarians recorded for this pet.
+  app.get("/api/pets/:id/vet-health-notes", async (req, res) => {
+    try {
+      const user = await requireUser(req, res)
+      if (!user) return
+      const petId = String(req.params.id || "")
+      const pet = await assertPetOwner(petId, user.id)
+      if (!pet) return res.status(404).json({ error: "Pet not found." })
+      const rows = await query(
+        `SELECT n.id, n.pet_id, n.vet_user_id, n.note_kind, n.body, n.created_at, u.name AS vet_name
+         FROM vet_health_notes n
+         INNER JOIN users u ON u.id = n.vet_user_id
+         WHERE n.pet_id = ?
+         ORDER BY n.created_at DESC`,
+        [petId],
+      )
+      res.json(
+        rows.map((r) => ({
+          id: String(r.id),
+          petId: String(r.pet_id),
+          vetUserId: String(r.vet_user_id),
+          vetName: r.vet_name,
+          noteKind: r.note_kind,
+          body: r.body,
+          createdAt: r.created_at,
+        })),
+      )
+    } catch (e) {
+      console.error(e)
+      const status = e.code === "ER_NO_SUCH_TABLE" ? 503 : 500
+      res.status(status).json({
+        error:
+          e.code === "ER_NO_SUCH_TABLE" ? "Run npm run migrate to enable vet health notes." : e.message,
+      })
     }
   })
 

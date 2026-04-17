@@ -8,8 +8,12 @@ export interface User {
   avatar?: string;
   bio?: string;
   createdAt: Date | string;
-  /** Set by API from users.is_admin — only admins can open the admin dashboard and delete pets/users. */
+  /** Set by API from users.is_admin — only admins can open the admin dashboard; admins cannot delete other users’ pets (owners delete from My Pets). */
   isAdmin?: boolean;
+  /** Set by API from users.is_vet — veterinarian accounts use the Vet Dashboard only (not the owner workspace). */
+  isVet?: boolean;
+  /** Professional license ID for display on the vet dashboard (optional). */
+  vetLicenseId?: string;
   /** Set by API from users.is_active — deactivated users cannot sign in. */
   isActive?: boolean;
 }
@@ -155,4 +159,10 @@ export type ViewType =
   | 'schedule' 
   | 'add-appointment'
   | 'settings'
-  | 'admin';
+  | 'admin'
+  | 'vet-dashboard'
+  | 'vet-assigned'
+  | 'vet-records'
+  | 'vet-vaccinations'
+  | 'vet-notes'
+  | 'vet-appointments';

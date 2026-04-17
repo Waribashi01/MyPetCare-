@@ -4,6 +4,29 @@
  */
 import bcrypt from "bcryptjs"
 
+/** MySQL TINYINT as 0/1 or "0"/"1" — Boolean("0") is wrongly true in JavaScript. */
+function mysqlTinynBool(v) {
+  if (v === true || v === 1) return true
+  if (v === false || v === 0) return false
+  if (typeof v === "bigint") return v === 1n
+  if (typeof Buffer !== "undefined" && Buffer.isBuffer?.(v)) return v.length > 0 && v[0] === 1
+  if (v == null) return false
+  const s = String(v).trim().toLowerCase()
+  if (s === "0" || s === "false" || s === "") return false
+  if (s === "1" || s === "true") return true
+  const n = Number(v)
+  return n === 1
+}
+
+/** JSON body flags — only treat explicit trues as true. */
+function bodyBool(v) {
+  if (v === true || v === 1) return true
+  if (v === false || v === 0) return false
+  if (v == null) return false
+  const s = String(v).trim().toLowerCase()
+  return s === "1" || s === "true"
+}
+
 export function registerAdminRoutes(app, { query, getUserFromAuthHeader }) {
   async function requireAdmin(req, res) {
     const user = await getUserFromAuthHeader(req)
@@ -86,7 +109,7 @@ export function registerAdminRoutes(app, { query, getUserFromAuthHeader }) {
       const admin = await requireAdmin(req, res)
       if (!admin) return
       const rows = await query(
-        `SELECT u.id, u.email, u.name, u.is_admin, u.is_active, u.created_at,
+        `SELECT u.id, u.email, u.name, u.is_admin, u.is_active, u.is_vet, u.vet_license_id, u.created_at,
                 (SELECT COUNT(*) FROM pets p WHERE p.user_id = u.id) AS pet_count
          FROM users u
          ORDER BY u.created_at DESC`,
@@ -96,8 +119,10 @@ export function registerAdminRoutes(app, { query, getUserFromAuthHeader }) {
           id: String(r.id),
           email: r.email,
           name: r.name,
-          isAdmin: Boolean(r.is_admin),
-          isActive: Number(r.is_active) !== 0,
+          isAdmin: mysqlTinynBool(r.is_admin),
+          isVet: mysqlTinynBool(r.is_vet),
+          vetLicenseId: r.vet_license_id ? String(r.vet_license_id) : undefined,
+          isActive: mysqlTinynBool(r.is_active),
           petCount: Number(r.pet_count) || 0,
           createdAt: r.created_at,
         })),
@@ -115,7 +140,14 @@ export function registerAdminRoutes(app, { query, getUserFromAuthHeader }) {
       const name = String(req.body?.name || "").trim()
       const email = String(req.body?.email || "").trim().toLowerCase()
       const password = String(req.body?.password || "")
-      const isAdmin = Boolean(req.body?.isAdmin)
+      let isAdmin = bodyBool(req.body?.isAdmin)
+      let isVet = bodyBool(req.body?.isVet)
+      const vetLicenseId = String(req.body?.vetLicenseId || "").trim() || null
+      if (isVet && isAdmin) {
+        return res.status(400).json({ error: "A user cannot be both administrator and veterinarian." })
+      }
+      if (isVet) isAdmin = false
+      if (isAdmin) isVet = false
       if (!name || !email || !password) {
         return res.status(400).json({ error: "Name, email, and password are required." })
       }
@@ -128,13 +160,13 @@ export function registerAdminRoutes(app, { query, getUserFromAuthHeader }) {
       }
       const passwordHash = await bcrypt.hash(password, 10)
       const ins = await query(
-        `INSERT INTO users (email, password_hash, name, is_admin, is_active)
-         VALUES (?, ?, ?, ?, 1)`,
-        [email, passwordHash, name, isAdmin ? 1 : 0],
+        `INSERT INTO users (email, password_hash, name, is_admin, is_vet, vet_license_id, is_active)
+         VALUES (?, ?, ?, ?, ?, ?, 1)`,
+        [email, passwordHash, name, isAdmin ? 1 : 0, isVet ? 1 : 0, vetLicenseId],
       )
       const userId = Number(ins.insertId)
       const rows = await query(
-        "SELECT id, email, name, is_admin, is_active, created_at FROM users WHERE id = ? LIMIT 1",
+        "SELECT id, email, name, is_admin, is_active, is_vet, vet_license_id, created_at FROM users WHERE id = ? LIMIT 1",
         [userId],
       )
       const r = rows[0]
@@ -142,8 +174,10 @@ export function registerAdminRoutes(app, { query, getUserFromAuthHeader }) {
         id: String(r.id),
         email: r.email,
         name: r.name,
-        isAdmin: Boolean(r.is_admin),
-        isActive: Number(r.is_active) !== 0,
+        isAdmin: mysqlTinynBool(r.is_admin),
+        isVet: mysqlTinynBool(r.is_vet),
+        vetLicenseId: r.vet_license_id ? String(r.vet_license_id) : undefined,
+        isActive: mysqlTinynBool(r.is_active),
         createdAt: r.created_at,
       })
     } catch (e) {
@@ -160,7 +194,7 @@ export function registerAdminRoutes(app, { query, getUserFromAuthHeader }) {
       if (!targetId) return res.status(400).json({ error: "Invalid user id." })
 
       const rows = await query(
-        "SELECT id, email, name, is_admin, is_active FROM users WHERE id = ? LIMIT 1",
+        "SELECT id, email, name, is_admin, is_active, is_vet, vet_license_id FROM users WHERE id = ? LIMIT 1",
         [targetId],
       )
       if (!rows.length) return res.status(404).json({ error: "User not found." })
@@ -174,10 +208,22 @@ export function registerAdminRoutes(app, { query, getUserFromAuthHeader }) {
       if (email !== null && !email) {
         return res.status(400).json({ error: "Email cannot be empty." })
       }
-      let isAdmin = existing.is_admin
-      if (req.body?.isAdmin !== undefined) isAdmin = req.body.isAdmin ? 1 : 0
-      let isActive = existing.is_active
-      if (req.body?.isActive !== undefined) isActive = req.body.isActive ? 1 : 0
+      let isAdmin = mysqlTinynBool(existing.is_admin) ? 1 : 0
+      if (req.body?.isAdmin !== undefined) isAdmin = bodyBool(req.body.isAdmin) ? 1 : 0
+      let isVet = mysqlTinynBool(existing.is_vet) ? 1 : 0
+      if (req.body?.isVet !== undefined) isVet = bodyBool(req.body.isVet) ? 1 : 0
+      let vetLicenseId = existing.vet_license_id
+      if (req.body?.vetLicenseId !== undefined) {
+        vetLicenseId = String(req.body.vetLicenseId || "").trim() || null
+      }
+      let isActive = mysqlTinynBool(existing.is_active) ? 1 : 0
+      if (req.body?.isActive !== undefined) isActive = bodyBool(req.body.isActive) ? 1 : 0
+
+      if (isVet && isAdmin) {
+        return res.status(400).json({ error: "A user cannot be both administrator and veterinarian." })
+      }
+      if (isVet) isAdmin = 0
+      if (isAdmin) isVet = 0
 
       if (targetId === String(admin.id)) {
         if (isAdmin === 0) {
@@ -198,13 +244,15 @@ export function registerAdminRoutes(app, { query, getUserFromAuthHeader }) {
            name = COALESCE(?, name),
            email = COALESCE(?, email),
            is_admin = ?,
+           is_vet = ?,
+           vet_license_id = ?,
            is_active = ?
          WHERE id = ?`,
-        [name || null, email || null, isAdmin, isActive, targetId],
+        [name || null, email || null, isAdmin, isVet, vetLicenseId, isActive, targetId],
       )
 
       const out = await query(
-        "SELECT id, email, name, is_admin, is_active, created_at FROM users WHERE id = ? LIMIT 1",
+        "SELECT id, email, name, is_admin, is_active, is_vet, vet_license_id, created_at FROM users WHERE id = ? LIMIT 1",
         [targetId],
       )
       const r = out[0]
@@ -212,8 +260,10 @@ export function registerAdminRoutes(app, { query, getUserFromAuthHeader }) {
         id: String(r.id),
         email: r.email,
         name: r.name,
-        isAdmin: Boolean(r.is_admin),
-        isActive: Number(r.is_active) !== 0,
+        isAdmin: mysqlTinynBool(r.is_admin),
+        isVet: mysqlTinynBool(r.is_vet),
+        vetLicenseId: r.vet_license_id ? String(r.vet_license_id) : undefined,
+        isActive: mysqlTinynBool(r.is_active),
         createdAt: r.created_at,
       })
     } catch (e) {
