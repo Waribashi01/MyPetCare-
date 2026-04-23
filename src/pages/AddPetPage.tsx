@@ -1,9 +1,9 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import type { ViewType, PetType, Pet } from '@/types';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
-import { ArrowLeft, Camera, Lightbulb } from 'lucide-react';
+import { ArrowLeft, Camera, Lightbulb, Search } from 'lucide-react';
 import { gsap } from 'gsap';
 import { ScrollTrigger } from 'gsap/ScrollTrigger';
 import { toast } from 'sonner';
@@ -19,9 +19,120 @@ interface AddPetPageProps {
 
 const petTypes: PetType[] = ['Dog', 'Cat', 'Bird', 'Rabbit', 'Other'];
 
+/** Curated breeds for search-as-you-type (owners can still pick or type any custom value). */
+const BREEDS_BY_TYPE: Record<PetType, readonly string[]> = {
+  Dog: [
+    'Mixed breed',
+    'Golden Retriever',
+    'Labrador Retriever',
+    'German Shepherd',
+    'French Bulldog',
+    'Bulldog',
+    'Poodle',
+    'Beagle',
+    'Rottweiler',
+    'Yorkshire Terrier',
+    'Dachshund',
+    'Siberian Husky',
+    'Shih Tzu',
+    'Border Collie',
+    'Australian Shepherd',
+    'Cocker Spaniel',
+    'Chihuahua',
+    'Boxer',
+    'Doberman Pinscher',
+    'Great Dane',
+    'Cavalier King Charles Spaniel',
+    'Maltese',
+    'Pomeranian',
+    'Schnauzer',
+    'Jack Russell Terrier',
+    'Pug',
+    'Mastiff',
+    'Saint Bernard',
+    'Other (describe in notes)',
+  ],
+  Cat: [
+    'Mixed breed',
+    'Domestic Shorthair',
+    'Domestic Longhair',
+    'Persian',
+    'Maine Coon',
+    'Ragdoll',
+    'British Shorthair',
+    'Siamese',
+    'Bengal',
+    'Sphynx',
+    'Scottish Fold',
+    'American Shorthair',
+    'Russian Blue',
+    'Norwegian Forest Cat',
+    'Abyssinian',
+    'Birman',
+    'Oriental Shorthair',
+    'Devon Rex',
+    'Himalayan',
+    'Other (describe in notes)',
+  ],
+  Bird: [
+    'Mixed / unknown',
+    'Budgerigar (Budgie)',
+    'Cockatiel',
+    'Lovebird',
+    'Canary',
+    'Finch (Zebra)',
+    'Conure',
+    'African Grey Parrot',
+    'Macaw',
+    'Cockatoo',
+    'Amazon Parrot',
+    'Quaker Parakeet',
+    'Eclectus',
+    'Dove / Pigeon',
+    'Chicken',
+    'Duck',
+    'Other (describe in notes)',
+  ],
+  Rabbit: [
+    'Mixed breed',
+    'Holland Lop',
+    'Mini Lop',
+    'Netherland Dwarf',
+    'Lionhead',
+    'Flemish Giant',
+    'Rex',
+    'English Angora',
+    'Dutch',
+    'Mini Rex',
+    'Polish',
+    'Harlequin',
+    'Other (describe in notes)',
+  ],
+  Other: [
+    'Mixed / unspecified',
+    'Hamster',
+    'Guinea Pig',
+    'Gerbil',
+    'Rat',
+    'Mouse',
+    'Chinchilla',
+    'Ferret',
+    'Turtle',
+    'Tortoise',
+    'Snake',
+    'Lizard',
+    'Fish',
+    'Horse',
+    'Goat',
+    'Other (describe in notes)',
+  ],
+};
+
 export default function AddPetPage({ onNavigate, editMode = false }: AddPetPageProps) {
   const sectionRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const breedInputRef = useRef<HTMLInputElement>(null);
+  const breedComboRef = useRef<HTMLDivElement>(null);
   const [formData, setFormData] = useState({
     name: '',
     type: 'Dog' as PetType,
@@ -35,6 +146,35 @@ export default function AddPetPage({ onNavigate, editMode = false }: AddPetPageP
   const [editingId, setEditingId] = useState<string | null>(null);
   const [selectedPhoto, setSelectedPhoto] = useState<File | null>(null);
   const [selectedPhotoPreviewUrl, setSelectedPhotoPreviewUrl] = useState<string | null>(null);
+  const [breedMenuOpen, setBreedMenuOpen] = useState(false);
+  const [breedActiveIndex, setBreedActiveIndex] = useState(-1);
+
+  const breedCatalog = BREEDS_BY_TYPE[formData.type] ?? BREEDS_BY_TYPE.Other;
+
+  const breedSuggestions = useMemo(() => {
+    const q = formData.breed.trim().toLowerCase();
+    if (!q) return [...breedCatalog].slice(0, 12);
+    return breedCatalog.filter((b) => b.toLowerCase().includes(q)).slice(0, 20);
+  }, [formData.breed, breedCatalog]);
+
+  const closeBreedMenu = useCallback(() => {
+    setBreedMenuOpen(false);
+    setBreedActiveIndex(-1);
+  }, []);
+
+  useEffect(() => {
+    if (!breedMenuOpen) return;
+    const onDocMouseDown = (e: MouseEvent) => {
+      const el = breedComboRef.current;
+      if (el && !el.contains(e.target as Node)) closeBreedMenu();
+    };
+    document.addEventListener('mousedown', onDocMouseDown);
+    return () => document.removeEventListener('mousedown', onDocMouseDown);
+  }, [breedMenuOpen, closeBreedMenu]);
+
+  useEffect(() => {
+    setBreedActiveIndex(-1);
+  }, [formData.type]);
 
   useEffect(() => {
     if (!editMode) return;
@@ -188,7 +328,43 @@ export default function AddPetPage({ onNavigate, editMode = false }: AddPetPageP
   };
 
   const handleChange = (field: string, value: string) => {
-    setFormData(prev => ({ ...prev, [field]: value }));
+    setFormData((prev) => ({ ...prev, [field]: value }));
+  };
+
+  const selectBreed = (value: string) => {
+    handleChange('breed', value);
+    closeBreedMenu();
+    breedInputRef.current?.focus();
+  };
+
+  const onBreedKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (!breedMenuOpen && (e.key === 'ArrowDown' || e.key === 'Enter')) {
+      setBreedMenuOpen(true);
+      setBreedActiveIndex(0);
+      e.preventDefault();
+      return;
+    }
+    if (!breedMenuOpen) return;
+
+    if (e.key === 'Escape') {
+      closeBreedMenu();
+      e.preventDefault();
+      return;
+    }
+    if (e.key === 'ArrowDown') {
+      setBreedActiveIndex((i) => Math.min(i + 1, breedSuggestions.length - 1));
+      e.preventDefault();
+      return;
+    }
+    if (e.key === 'ArrowUp') {
+      setBreedActiveIndex((i) => Math.max(i - 1, 0));
+      e.preventDefault();
+      return;
+    }
+    if (e.key === 'Enter' && breedActiveIndex >= 0 && breedSuggestions[breedActiveIndex]) {
+      selectBreed(breedSuggestions[breedActiveIndex]);
+      e.preventDefault();
+    }
   };
 
   useEffect(() => {
@@ -293,19 +469,73 @@ export default function AddPetPage({ onNavigate, editMode = false }: AddPetPageP
                   <Label htmlFor="breed" className="text-sm font-medium text-[#1A202C]">
                     Breed
                   </Label>
-                  <div className="relative">
+                  <div ref={breedComboRef} className="relative">
                     <Input
+                      ref={breedInputRef}
                       id="breed"
+                      role="combobox"
+                      aria-expanded={breedMenuOpen}
+                      aria-autocomplete="list"
+                      aria-controls="breed-suggestions"
                       placeholder="Search or enter breed"
                       value={formData.breed}
-                      onChange={(e) => handleChange('breed', e.target.value)}
-                      className="h-12 bg-[#F3F7FB] border-[#D6E3F0] rounded-xl text-[#1A202C] placeholder:text-[#5A6B7A]/50 focus:border-[#2B6CB0] focus:ring-[#2B6CB0]"
+                      autoComplete="off"
+                      onChange={(e) => {
+                        handleChange('breed', e.target.value);
+                        setBreedMenuOpen(true);
+                        setBreedActiveIndex(-1);
+                      }}
+                      onFocus={() => {
+                        setBreedMenuOpen(true);
+                        setBreedActiveIndex(-1);
+                      }}
+                      onKeyDown={onBreedKeyDown}
+                      className="h-12 pr-10 bg-[#F3F7FB] border-[#D6E3F0] rounded-xl text-[#1A202C] placeholder:text-[#5A6B7A]/50 focus:border-[#2B6CB0] focus:ring-[#2B6CB0]"
                       required
                     />
-                    <button type="button" className="absolute right-3 top-1/2 -translate-y-1/2 text-[#5A6B7A]">
-                      🔍
+                    <button
+                      type="button"
+                      tabIndex={-1}
+                      className="absolute right-3 top-1/2 -translate-y-1/2 text-[#5A6B7A] hover:text-[#2B6CB0] p-1 rounded-md hover:bg-[#EAF2FF]"
+                      aria-label="Open breed suggestions"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => {
+                        breedInputRef.current?.focus();
+                        setBreedMenuOpen((o) => !o);
+                        setBreedActiveIndex(-1);
+                      }}
+                    >
+                      <Search className="w-4 h-4" />
                     </button>
+                    {breedMenuOpen && (
+                      <ul
+                        id="breed-suggestions"
+                        role="listbox"
+                        className="absolute z-50 mt-1 w-full max-h-52 overflow-auto rounded-xl border border-[#D6E3F0] bg-white py-1 shadow-lg"
+                      >
+                        {breedSuggestions.length === 0 ? (
+                          <li className="px-3 py-2 text-sm text-[#5A6B7A]">No matches — keep typing to use a custom breed.</li>
+                        ) : (
+                          breedSuggestions.map((b, idx) => (
+                            <li key={`${b}-${idx}`} role="option" aria-selected={idx === breedActiveIndex}>
+                              <button
+                                type="button"
+                                className={`w-full text-left px-3 py-2 text-sm ${
+                                  idx === breedActiveIndex ? 'bg-[#EAF2FF] text-[#2B6CB0]' : 'text-[#1A202C] hover:bg-[#F3F7FB]'
+                                }`}
+                                onMouseDown={(e) => e.preventDefault()}
+                                onMouseEnter={() => setBreedActiveIndex(idx)}
+                                onClick={() => selectBreed(b)}
+                              >
+                                {b}
+                              </button>
+                            </li>
+                          ))
+                        )}
+                      </ul>
+                    )}
                   </div>
+                  <p className="text-xs text-[#5A6B7A]">Suggestions update by pet type. You can always type a breed not listed.</p>
                 </div>
 
                 {/* Age and Weight */}

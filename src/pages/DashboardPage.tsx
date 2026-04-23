@@ -155,10 +155,13 @@ export default function DashboardPage({ onNavigate, userName }: DashboardPagePro
     }
   };
 
-  const firstScheduled = appointments.find((x) => x.status === 'Scheduled');
-  const apptHint = firstScheduled
-    ? `${firstScheduled.petName}: ${firstScheduled.reason}`
-    : 'Add appointments under Schedule';
+  const upcomingStatuses = new Set(['Pending', 'Confirmed', 'Rescheduled']);
+  const firstUpcoming = [...appointments]
+    .filter((x) => upcomingStatuses.has(x.status))
+    .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime())[0];
+  const apptHint = firstUpcoming
+    ? `${firstUpcoming.petName} (${firstUpcoming.status}): ${firstUpcoming.reason}`
+    : 'Book a vet visit under Schedule';
 
   const alertReminders = reminders.filter((r) => !r.completed).slice(0, 3);
   const greet = userName.trim() || 'there';

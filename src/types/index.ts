@@ -108,16 +108,29 @@ export interface Reminder {
   description?: string;
 }
 
-// Appointment Types
+// Appointment Types (vet booking workflow)
+export type AppointmentStatus =
+  | 'Pending'
+  | 'Confirmed'
+  | 'Rejected'
+  | 'Rescheduled'
+  | 'Completed'
+  | 'Missed';
+
 export interface Appointment {
   id: string;
   petId: string;
   petName: string;
+  vetId?: string;
+  vetName?: string;
   reason: string;
   date: Date;
   time: string;
+  proposedDate?: Date;
+  proposedTime?: string;
   notes?: string;
-  status: 'Scheduled' | 'Completed' | 'Cancelled';
+  vetNotes?: string;
+  status: AppointmentStatus;
 }
 
 // Activity Types

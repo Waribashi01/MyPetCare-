@@ -2,6 +2,8 @@
  * Veterinarian-only API: assigned pets, medical read views, limited writes, audit trail.
  * @param {import('express').Application} app
  */
+import { generateSlotsFromSettings, normalizeTime } from "./bookingUtils.mjs"
+
 export function registerVetRoutes(app, { query, getUserFromAuthHeader }) {
   /** Same rules as server.mjs — session user flags can disagree with DB after role changes. */
   function mysqlTinynBool(v) {
@@ -30,6 +32,47 @@ export function registerVetRoutes(app, { query, getUserFromAuthHeader }) {
       return null
     }
     return { ...user, isVet: true }
+  }
+
+  async function pushNotification(userId, title, message, notifType = "info") {
+    await query(`INSERT INTO notifications (user_id, title, message, notif_type) VALUES (?, ?, ?, ?)`, [
+      userId,
+      String(title).slice(0, 200),
+      String(message).slice(0, 4000),
+      notifType,
+    ])
+  }
+
+  async function loadVetBookingSettings(vetId) {
+    const rows = await query(`SELECT day_start, day_end, slot_minutes FROM vet_booking_settings WHERE vet_user_id = ? LIMIT 1`, [
+      vetId,
+    ])
+    if (rows.length) {
+      const r = rows[0]
+      return {
+        dayStart: r.day_start,
+        dayEnd: r.day_end,
+        slotMinutes: Number(r.slot_minutes) || 30,
+      }
+    }
+    return { dayStart: "09:00:00", dayEnd: "17:00:00", slotMinutes: 30 }
+  }
+
+  async function slotTakenByOther(vetId, dateStr, timeNorm, excludeApptId) {
+    if (!vetId || !dateStr || !timeNorm) return false
+    const ex = excludeApptId != null && excludeApptId !== "" ? String(excludeApptId) : "0"
+    const rows = await query(
+      `SELECT id FROM appointments
+       WHERE vet_user_id = ?
+         AND id <> ?
+         AND (
+           (status IN ('Pending','Confirmed') AND appt_date = ? AND appt_time = ?)
+           OR (status = 'Rescheduled' AND proposed_appt_date = ? AND proposed_appt_time = ?)
+         )
+       LIMIT 1`,
+      [vetId, ex, dateStr, timeNorm, dateStr, timeNorm],
+    )
+    return rows.length > 0
   }
 
   async function logAudit(userId, action, entityType, entityId, detail) {
@@ -105,7 +148,7 @@ export function registerVetRoutes(app, { query, getUserFromAuthHeader }) {
         const apptRows = await query(
           `SELECT COUNT(*) AS c FROM appointments
            WHERE pet_id IN (${placeholders})
-             AND status = 'Scheduled'
+             AND status IN ('Pending','Confirmed')
              AND appt_date <= DATE_ADD(CURDATE(), INTERVAL 14 DAY)`,
           petIds,
         )
@@ -118,11 +161,17 @@ export function registerVetRoutes(app, { query, getUserFromAuthHeader }) {
         )
         recentMedicalUpdates = Number(hrRows[0]?.c) || 0
       }
+      const bookNeed = await query(
+        `SELECT COUNT(*) AS c FROM appointments WHERE vet_user_id = ? AND status = 'Pending'`,
+        [vet.id],
+      )
+      const pendingBookingRequests = Number(bookNeed[0]?.c) || 0
       res.json({
         assignedPetsCount: assignedCount,
         upcomingVaccinations,
         pendingCheckups,
         recentMedicalUpdates,
+        pendingBookingRequests,
       })
     } catch (e) {
       console.error(e)
@@ -429,30 +478,82 @@ export function registerVetRoutes(app, { query, getUserFromAuthHeader }) {
     }
   })
 
+  app.get("/api/vet/booking-settings", async (req, res) => {
+    try {
+      const vet = await requireVet(req, res)
+      if (!vet) return
+      const s = await loadVetBookingSettings(vet.id)
+      res.json({
+        dayStart: normalizeTime(s.dayStart),
+        dayEnd: normalizeTime(s.dayEnd),
+        slotMinutes: s.slotMinutes,
+      })
+    } catch (e) {
+      console.error(e)
+      res.status(500).json({ error: e.message || "Could not load booking settings." })
+    }
+  })
+
+  app.patch("/api/vet/booking-settings", async (req, res) => {
+    try {
+      const vet = await requireVet(req, res)
+      if (!vet) return
+      const dayStart = normalizeTime(String(req.body?.dayStart || "09:00"))
+      const dayEnd = normalizeTime(String(req.body?.dayEnd || "17:00"))
+      let slotMinutes = Number(req.body?.slotMinutes)
+      if (!Number.isFinite(slotMinutes)) slotMinutes = 30
+      slotMinutes = Math.min(120, Math.max(15, Math.round(slotMinutes)))
+      const slots = generateSlotsFromSettings(`${dayStart}:00`, `${dayEnd}:00`, slotMinutes)
+      if (!slots.length) {
+        return res.status(400).json({ error: "dayEnd must be after dayStart with at least one slot." })
+      }
+      await query(
+        `INSERT INTO vet_booking_settings (vet_user_id, day_start, day_end, slot_minutes)
+         VALUES (?, ?, ?, ?)
+         ON DUPLICATE KEY UPDATE day_start = VALUES(day_start), day_end = VALUES(day_end), slot_minutes = VALUES(slot_minutes)`,
+        [vet.id, `${dayStart}:00`, `${dayEnd}:00`, slotMinutes],
+      )
+      await logAudit(vet.id, "update", "vet_booking_settings", vet.id, `hours ${dayStart}-${dayEnd} every ${slotMinutes}m`)
+      res.json({ dayStart, dayEnd, slotMinutes })
+    } catch (e) {
+      console.error(e)
+      res.status(500).json({ error: e.message || "Could not save booking settings." })
+    }
+  })
+
   app.get("/api/vet/appointments", async (req, res) => {
     try {
       const vet = await requireVet(req, res)
       if (!vet) return
       const rows = await query(
-        `SELECT a.id, a.pet_id, a.pet_name, a.reason, a.appt_date, a.appt_time, a.notes, a.status, p.name AS pet_display_name
-         FROM pet_vet_shares s
-         INNER JOIN appointments a ON a.pet_id = s.pet_id
+        `SELECT a.*, p.name AS pet_display_name, u.name AS owner_name, u.email AS owner_email
+         FROM appointments a
          INNER JOIN pets p ON p.id = a.pet_id
-         WHERE s.vet_user_id = ?
+         LEFT JOIN users u ON u.id = p.user_id
+         WHERE a.vet_user_id = ?
+            OR (a.vet_user_id IS NULL AND EXISTS (
+              SELECT 1 FROM pet_vet_shares s WHERE s.pet_id = a.pet_id AND s.vet_user_id = ?
+            ))
          ORDER BY a.appt_date ASC, a.appt_time ASC
-         LIMIT 200`,
-        [vet.id],
+         LIMIT 300`,
+        [vet.id, vet.id],
       )
       res.json(
         rows.map((r) => ({
           id: String(r.id),
           petId: String(r.pet_id),
           petName: r.pet_display_name || r.pet_name,
+          ownerName: r.owner_name || "",
+          ownerEmail: r.owner_email || "",
           reason: r.reason,
           date: r.appt_date,
-          time: r.appt_time,
+          time: normalizeTime(r.appt_time),
+          proposedDate: r.proposed_appt_date || undefined,
+          proposedTime: r.proposed_appt_time ? normalizeTime(r.proposed_appt_time) : undefined,
           notes: r.notes || undefined,
+          vetNotes: r.vet_notes || undefined,
           status: r.status,
+          vetUserId: r.vet_user_id != null ? String(r.vet_user_id) : undefined,
         })),
       )
     } catch (e) {
@@ -461,11 +562,196 @@ export function registerVetRoutes(app, { query, getUserFromAuthHeader }) {
     }
   })
 
+  app.patch("/api/vet/appointments/:id", async (req, res) => {
+    try {
+      const vet = await requireVet(req, res)
+      if (!vet) return
+      const id = String(req.params.id || "")
+      const action = String(req.body?.action || "").toLowerCase()
+      const rows = await query(
+        `SELECT a.*, COALESCE(a.owner_user_id, p.user_id) AS owner_user_id, p.name AS pet_display_name
+         FROM appointments a
+         INNER JOIN pets p ON p.id = a.pet_id
+         WHERE a.id = ? AND (a.vet_user_id = ? OR (a.vet_user_id IS NULL AND EXISTS (
+           SELECT 1 FROM pet_vet_shares s WHERE s.pet_id = a.pet_id AND s.vet_user_id = ?
+         )))
+         LIMIT 1`,
+        [id, vet.id, vet.id],
+      )
+      if (!rows.length) {
+        return res.status(404).json({ error: "Appointment not found or not assigned to you." })
+      }
+      const a = rows[0]
+      const ownerId = a.owner_user_id != null ? String(a.owner_user_id) : ""
+      const petLabel = a.pet_display_name || a.pet_name
+      const vetNotesIn = String(req.body?.vetNotes || "").trim() || null
+
+      if (action === "accept") {
+        if (String(a.status) !== "Pending") {
+          return res.status(400).json({ error: "Only pending requests can be accepted." })
+        }
+        if (a.vet_user_id && String(a.vet_user_id) !== String(vet.id)) {
+          return res.status(403).json({ error: "Not your booking." })
+        }
+        if (!a.vet_user_id) {
+          await query(`UPDATE appointments SET vet_user_id = ? WHERE id = ?`, [vet.id, id])
+        }
+        const vid = String(vet.id)
+        const d = String(a.appt_date).slice(0, 10)
+        const t = normalizeTime(a.appt_time)
+        if (await slotTakenByOther(vid, d, t, id)) {
+          return res.status(409).json({ error: "That slot is no longer available." })
+        }
+        await query(`UPDATE appointments SET status = 'Confirmed', vet_user_id = ? WHERE id = ?`, [vet.id, id])
+        if (ownerId) {
+          await pushNotification(
+            ownerId,
+            "Appointment confirmed",
+            `${petLabel}: your visit on ${d} at ${t} is confirmed.`,
+            "success",
+          )
+        }
+        await logAudit(vet.id, "accept", "appointment", id, `Confirmed ${d} ${t}`)
+      } else if (action === "reject") {
+        if (String(a.status) !== "Pending" && String(a.status) !== "Rescheduled") {
+          return res.status(400).json({ error: "Nothing to reject for this appointment." })
+        }
+        await query(
+          `UPDATE appointments SET status = 'Rejected', proposed_appt_date = NULL, proposed_appt_time = NULL WHERE id = ?`,
+          [id],
+        )
+        if (ownerId) {
+          await pushNotification(ownerId, "Appointment update", `Your booking for ${petLabel} was declined.`, "warning")
+        }
+        await logAudit(vet.id, "reject", "appointment", id, "Rejected")
+      } else if (action === "reschedule") {
+        const pd = String(req.body?.proposedDate || "").trim()
+        const pt = normalizeTime(String(req.body?.proposedTime || "").trim())
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(pd) || !pt) {
+          return res.status(400).json({ error: "proposedDate (YYYY-MM-DD) and proposedTime are required." })
+        }
+        const st = String(a.status)
+        if (st !== "Pending" && st !== "Confirmed") {
+          return res.status(400).json({ error: "Can only suggest a new time for pending or confirmed visits." })
+        }
+        const vid = a.vet_user_id ? String(a.vet_user_id) : String(vet.id)
+        if (a.vet_user_id && String(a.vet_user_id) !== String(vet.id)) {
+          return res.status(403).json({ error: "Not your booking." })
+        }
+        const { dayStart, dayEnd, slotMinutes } = await loadVetBookingSettings(vid)
+        const allowed = new Set(generateSlotsFromSettings(dayStart, dayEnd, slotMinutes))
+        if (!allowed.has(pt)) {
+          return res.status(400).json({ error: "Proposed time is outside your published slot grid." })
+        }
+        if (await slotTakenByOther(vid, pd, pt, id)) {
+          return res.status(409).json({ error: "That slot is already booked." })
+        }
+        if (!a.vet_user_id) {
+          await query(`UPDATE appointments SET vet_user_id = ? WHERE id = ?`, [vet.id, id])
+        }
+        await query(
+          `UPDATE appointments SET proposed_appt_date = ?, proposed_appt_time = ?, status = 'Rescheduled' WHERE id = ?`,
+          [pd, pt, id],
+        )
+        if (ownerId) {
+          await pushNotification(
+            ownerId,
+            "New time suggested",
+            `${petLabel}: your vet suggests ${pd} at ${pt}. Open Schedule to accept or decline.`,
+            "info",
+          )
+        }
+        await logAudit(vet.id, "reschedule", "appointment", id, `Proposed ${pd} ${pt}`)
+      } else if (action === "complete") {
+        if (String(a.status) !== "Confirmed") {
+          return res.status(400).json({ error: "Only confirmed visits can be marked complete." })
+        }
+        const d = String(a.appt_date).slice(0, 10)
+        const today = new Date().toISOString().slice(0, 10)
+        if (d > today) {
+          return res.status(400).json({ error: "Cannot complete a visit before its date." })
+        }
+        await query(`UPDATE appointments SET status = 'Completed', vet_notes = COALESCE(?, vet_notes) WHERE id = ?`, [
+          vetNotesIn,
+          id,
+        ])
+        if (ownerId) {
+          await pushNotification(ownerId, "Visit completed", `${petLabel}: your appointment was marked completed.`, "success")
+        }
+        await logAudit(vet.id, "complete", "appointment", id, "Completed")
+      } else if (action === "missed") {
+        if (String(a.status) !== "Confirmed") {
+          return res.status(400).json({ error: "Only confirmed visits can be marked missed." })
+        }
+        const d = String(a.appt_date).slice(0, 10)
+        const today = new Date().toISOString().slice(0, 10)
+        if (d > today) {
+          return res.status(400).json({ error: "Cannot mark missed before the appointment date." })
+        }
+        await query(`UPDATE appointments SET status = 'Missed', vet_notes = COALESCE(?, vet_notes) WHERE id = ?`, [
+          vetNotesIn,
+          id,
+        ])
+        if (ownerId) {
+          await pushNotification(ownerId, "Missed appointment", `${petLabel}: the visit was marked as missed (no-show).`, "warning")
+        }
+        await logAudit(vet.id, "missed", "appointment", id, "Missed")
+      } else if (action === "notes") {
+        if (!vetNotesIn) {
+          return res.status(400).json({ error: "vetNotes is required." })
+        }
+        await query(`UPDATE appointments SET vet_notes = ? WHERE id = ?`, [vetNotesIn, id])
+        await logAudit(vet.id, "notes", "appointment", id, "Updated vet notes")
+      } else {
+        return res.status(400).json({ error: "Unknown action. Use accept, reject, reschedule, complete, missed, or notes." })
+      }
+
+      const out = await query(
+        `SELECT a.*, p.name AS pet_display_name, u.name AS owner_name, u.email AS owner_email
+         FROM appointments a
+         INNER JOIN pets p ON p.id = a.pet_id
+         LEFT JOIN users u ON u.id = p.user_id
+         WHERE a.id = ? LIMIT 1`,
+        [id],
+      )
+      const r = out[0]
+      res.json({
+        id: String(r.id),
+        petId: String(r.pet_id),
+        petName: r.pet_display_name || r.pet_name,
+        ownerName: r.owner_name || "",
+        ownerEmail: r.owner_email || "",
+        reason: r.reason,
+        date: r.appt_date,
+        time: normalizeTime(r.appt_time),
+        proposedDate: r.proposed_appt_date || undefined,
+        proposedTime: r.proposed_appt_time ? normalizeTime(r.proposed_appt_time) : undefined,
+        notes: r.notes || undefined,
+        vetNotes: r.vet_notes || undefined,
+        status: r.status,
+        vetUserId: r.vet_user_id != null ? String(r.vet_user_id) : undefined,
+      })
+    } catch (e) {
+      console.error(e)
+      res.status(500).json({ error: e.message || "Could not update appointment." })
+    }
+  })
+
   app.get("/api/vet/notifications", async (req, res) => {
     try {
       const vet = await requireVet(req, res)
       if (!vet) return
-      const alerts = []
+      const nRows = await query(
+        `SELECT id, title, message, notif_type, created_at FROM notifications WHERE user_id = ? ORDER BY created_at DESC LIMIT 25`,
+        [vet.id],
+      )
+      const alerts = nRows.map((n) => ({
+        id: `db-${n.id}`,
+        title: n.title,
+        message: n.message,
+        type: n.notif_type || "info",
+        createdAt: n.created_at,
+      }))
       const pidRows = await query(`SELECT pet_id FROM pet_vet_shares WHERE vet_user_id = ?`, [vet.id])
       const petIds = pidRows.map((r) => r.pet_id)
       if (petIds.length) {
@@ -514,7 +800,7 @@ export function registerVetRoutes(app, { query, getUserFromAuthHeader }) {
            FROM appointments a
            INNER JOIN pets p ON p.id = a.pet_id
            WHERE a.pet_id IN (${ph})
-             AND a.status = 'Scheduled'
+             AND a.status IN ('Pending','Confirmed')
              AND a.appt_date < CURDATE()`,
           petIds,
         )

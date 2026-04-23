@@ -8,7 +8,14 @@ export function dashboardStatsFromData(
   exercises: Exercise[],
 ) {
   const totalPets = pets.length
-  const upcomingAppointments = appointments.filter((a) => a.status === "Scheduled").length
+  const upcomingAppointments = appointments.filter((a) => {
+    if (!["Pending", "Confirmed", "Rescheduled"].includes(a.status)) return false
+    const day = new Date(a.date instanceof Date ? a.date.getTime() : new Date(a.date as string).getTime())
+    day.setHours(0, 0, 0, 0)
+    const start = new Date()
+    start.setHours(0, 0, 0, 0)
+    return day.getTime() >= start.getTime()
+  }).length
   const recentRecords = records.filter((r) => {
     const daysDiff = (Date.now() - r.date.getTime()) / (1000 * 60 * 60 * 24)
     return daysDiff <= 30

@@ -2,7 +2,7 @@ import { useState, useEffect, useRef } from 'react';
 import type { ViewType, Pet } from '@/types';
 import { apiJson } from '@/lib/api';
 import { petFromApi } from '@/lib/models';
-import { Calendar, Clock, Shield, RefreshCw, FileText } from 'lucide-react';
+import { Calendar, Clock, Shield, RefreshCw, FileText, Stethoscope } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -12,6 +12,13 @@ import { toast } from 'sonner';
 
 gsap.registerPlugin(ScrollTrigger);
 
+interface VetListItem {
+  id: string;
+  name: string;
+  email: string;
+  vetLicenseId?: string;
+}
+
 interface AddAppointmentPageProps {
   onNavigate: (view: ViewType) => void;
 }
@@ -19,69 +26,96 @@ interface AddAppointmentPageProps {
 export default function AddAppointmentPage({ onNavigate }: AddAppointmentPageProps) {
   const sectionRef = useRef<HTMLDivElement>(null);
   const [pets, setPets] = useState<Pet[]>([]);
-  const [selectedPet, setSelectedPet] = useState<string>('');
+  const [vets, setVets] = useState<VetListItem[]>([]);
+  const [selectedPet, setSelectedPet] = useState('');
+  const [selectedVet, setSelectedVet] = useState('');
   const [reason, setReason] = useState('');
   const [date, setDate] = useState('');
-  const [time, setTime] = useState('');
+  const [slots, setSlots] = useState<string[]>([]);
+  const [selectedTime, setSelectedTime] = useState('');
   const [notes, setNotes] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [loadingSlots, setLoadingSlots] = useState(false);
 
   useEffect(() => {
     (async () => {
       try {
-        const raw = await apiJson<Record<string, unknown>[]>('/api/pets');
-        const list = raw.map(petFromApi);
+        const [rawPets, rawVets] = await Promise.all([
+          apiJson<Record<string, unknown>[]>('/api/pets'),
+          apiJson<VetListItem[]>('/api/vets'),
+        ]);
+        const list = rawPets.map(petFromApi);
         setPets(list);
         if (list.length) setSelectedPet(list[0].id);
+        setVets(Array.isArray(rawVets) ? rawVets : []);
+        if (rawVets?.length) setSelectedVet(rawVets[0].id);
       } catch {
-        toast.error('Could not load pets');
+        toast.error('Could not load pets or veterinarians');
       }
     })();
   }, []);
 
   useEffect(() => {
+    if (!selectedVet || !date) {
+      setSlots([]);
+      setSelectedTime('');
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      setLoadingSlots(true);
+      try {
+        const res = await apiJson<{ slots: string[] }>(
+          `/api/vets/${encodeURIComponent(selectedVet)}/slots?date=${encodeURIComponent(date)}`,
+        );
+        if (!cancelled) {
+          setSlots(Array.isArray(res.slots) ? res.slots : []);
+          setSelectedTime('');
+        }
+      } catch {
+        if (!cancelled) {
+          setSlots([]);
+          toast.error('Could not load available times');
+        }
+      } finally {
+        if (!cancelled) setLoadingSlots(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedVet, date]);
+
+  useEffect(() => {
     const ctx = gsap.context(() => {
-      gsap.fromTo('.appointment-header',
+      gsap.fromTo(
+        '.appointment-header',
         { y: -20, opacity: 0 },
-        { 
-          y: 0, 
+        {
+          y: 0,
           opacity: 1,
           duration: 0.5,
           scrollTrigger: {
             trigger: sectionRef.current,
             start: 'top 80%',
-            toggleActions: 'play none none reverse'
-          }
-        }
+            toggleActions: 'play none none reverse',
+          },
+        },
       );
 
-      gsap.fromTo('.form-card',
+      gsap.fromTo(
+        '.form-card',
         { y: 50, opacity: 0 },
-        { 
-          y: 0, 
+        {
+          y: 0,
           opacity: 1,
           duration: 0.5,
           scrollTrigger: {
             trigger: '.form-card',
             start: 'top 85%',
-            toggleActions: 'play none none reverse'
-          }
-        }
-      );
-
-      gsap.fromTo('.info-card',
-        { y: 30, opacity: 0 },
-        { 
-          y: 0, 
-          opacity: 1,
-          duration: 0.5,
-          stagger: 0.08,
-          scrollTrigger: {
-            trigger: '.info-cards',
-            start: 'top 85%',
-            toggleActions: 'play none none reverse'
-          }
-        }
+            toggleActions: 'play none none reverse',
+          },
+        },
       );
     }, sectionRef);
 
@@ -94,24 +128,33 @@ export default function AddAppointmentPage({ onNavigate }: AddAppointmentPagePro
       toast.error('Add a pet first');
       return;
     }
+    if (!selectedVet) {
+      toast.error('Select a veterinarian');
+      return;
+    }
+    if (!date || !selectedTime) {
+      toast.error('Pick a date and an available time slot');
+      return;
+    }
     setIsSubmitting(true);
     try {
       await apiJson('/api/appointments', {
         method: 'POST',
         body: JSON.stringify({
           petId: selectedPet,
+          vetId: selectedVet,
           reason,
           date,
-          time,
-          notes,
+          time: selectedTime,
+          notes: notes.trim() || undefined,
         }),
       });
-      toast.success('Appointment scheduled!', {
-        description: 'Saved to your database and visible on Schedule.',
+      toast.success('Booking request sent', {
+        description: 'Your vet will confirm or suggest another time. Check Schedule for status.',
       });
       onNavigate('schedule');
     } catch (err) {
-      toast.error('Could not save', { description: String(err) });
+      toast.error('Could not book', { description: String(err) });
     } finally {
       setIsSubmitting(false);
     }
@@ -121,8 +164,8 @@ export default function AddAppointmentPage({ onNavigate }: AddAppointmentPagePro
     return (
       <div ref={sectionRef} className="space-y-6 max-w-4xl">
         <div className="appointment-header mb-4">
-          <h1 className="text-2xl font-semibold text-[#1A202C] mb-1">Schedule Appointment</h1>
-          <p className="text-[#5A6B7A] mb-4">Add at least one pet before booking an appointment.</p>
+          <h1 className="text-2xl font-semibold text-[#1A202C] mb-1">Book appointment</h1>
+          <p className="text-[#5A6B7A] mb-4">Add at least one pet before booking with a vet.</p>
           <Button type="button" onClick={() => onNavigate('add-pet')} className="bg-[#2B6CB0] text-white rounded-xl">
             Add a pet
           </Button>
@@ -131,54 +174,88 @@ export default function AddAppointmentPage({ onNavigate }: AddAppointmentPagePro
     );
   }
 
+  if (!vets.length) {
+    return (
+      <div ref={sectionRef} className="space-y-6 max-w-4xl">
+        <div className="appointment-header mb-4">
+          <h1 className="text-2xl font-semibold text-[#1A202C] mb-1">Book appointment</h1>
+          <p className="text-[#5A6B7A] mb-4">
+            No veterinarian accounts are registered yet. An administrator can mark a user as a vet in Admin, then
+            you can book here.
+          </p>
+          <Button type="button" variant="outline" onClick={() => onNavigate('schedule')} className="rounded-xl">
+            Back to schedule
+          </Button>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div ref={sectionRef} className="space-y-6 max-w-4xl">
-      {/* Header */}
       <div className="appointment-header">
         <div className="flex items-center gap-2 text-sm text-[#5A6B7A] mb-2">
-          <button onClick={() => onNavigate('schedule')} className="hover:text-[#1A202C]">
+          <button type="button" onClick={() => onNavigate('schedule')} className="hover:text-[#1A202C]">
             Schedule
           </button>
           <span>›</span>
-          <span className="text-[#2B6CB0]">Add Appointment</span>
+          <span className="text-[#2B6CB0]">Book appointment</span>
         </div>
-        <div className="flex items-start justify-between">
+        <div className="flex items-start justify-between gap-4">
           <div>
-            <h1 className="text-2xl font-semibold text-[#1A202C] mb-1">Schedule Appointment</h1>
-            <p className="text-[#5A6B7A]">Book a clinical slot for pet care services and medical examinations.</p>
+            <h1 className="text-2xl font-semibold text-[#1A202C] mb-1">Book appointment</h1>
+            <p className="text-[#5A6B7A]">
+              Choose your pet, a veterinarian, and an open slot. The visit stays Pending until the vet accepts.
+            </p>
           </div>
           <div className="hidden sm:flex items-center gap-3 bg-[#EAF2FF] rounded-xl px-4 py-3">
             <div className="w-10 h-10 bg-white rounded-lg flex items-center justify-center">
-              <Calendar className="w-5 h-5 text-[#2B6CB0]" />
+              <Stethoscope className="w-5 h-5 text-[#2B6CB0]" />
             </div>
           </div>
         </div>
       </div>
 
-      {/* Form */}
       <form onSubmit={handleSubmit}>
         <div className="form-card bg-white rounded-[18px] p-6 shadow-[0_10px_30px_rgba(30,60,90,0.08)]">
           <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-            {/* Select Pet */}
             <div className="space-y-2">
-              <Label className="text-sm font-medium text-[#1A202C]">Select Pet</Label>
+              <Label className="text-sm font-medium text-[#1A202C]">Select pet</Label>
               <select
                 value={selectedPet}
                 onChange={(e) => setSelectedPet(e.target.value)}
                 className="w-full h-12 bg-[#F3F7FB] border border-[#D6E3F0] rounded-xl px-3 text-[#1A202C] focus:border-[#2B6CB0] focus:ring-[#2B6CB0]"
               >
-                <option value="">Choose a patient...</option>
-                {pets.map(pet => (
-                  <option key={pet.id} value={pet.id}>{pet.name}</option>
+                <option value="">Choose a pet…</option>
+                {pets.map((pet) => (
+                  <option key={pet.id} value={pet.id}>
+                    {pet.name}
+                  </option>
                 ))}
               </select>
             </div>
 
-            {/* Reason */}
             <div className="space-y-2">
-              <Label className="text-sm font-medium text-[#1A202C]">Reason for Visit</Label>
+              <Label className="text-sm font-medium text-[#1A202C]">Select veterinarian</Label>
+              <select
+                value={selectedVet}
+                onChange={(e) => setSelectedVet(e.target.value)}
+                className="w-full h-12 bg-[#F3F7FB] border border-[#D6E3F0] rounded-xl px-3 text-[#1A202C] focus:border-[#2B6CB0] focus:ring-[#2B6CB0]"
+              >
+                <option value="">Choose a vet…</option>
+                {vets.map((v) => (
+                  <option key={v.id} value={v.id}>
+                    {v.name}
+                    {v.vetLicenseId ? ` (${v.vetLicenseId})` : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="space-y-2 md:col-span-2">
+              <Label className="text-sm font-medium text-[#1A202C]">Reason for visit</Label>
               <Input
-                placeholder="e.g., Dental Cleaning"
+                placeholder="e.g. Annual exam, limping, vaccine boosters"
                 value={reason}
                 onChange={(e) => setReason(e.target.value)}
                 className="h-12 bg-[#F3F7FB] border-[#D6E3F0] rounded-xl text-[#1A202C]"
@@ -186,9 +263,8 @@ export default function AddAppointmentPage({ onNavigate }: AddAppointmentPagePro
               />
             </div>
 
-            {/* Date */}
             <div className="space-y-2">
-              <Label className="text-sm font-medium text-[#1A202C]">Appointment Date</Label>
+              <Label className="text-sm font-medium text-[#1A202C]">Date</Label>
               <div className="relative">
                 <Input
                   type="date"
@@ -201,34 +277,47 @@ export default function AddAppointmentPage({ onNavigate }: AddAppointmentPagePro
               </div>
             </div>
 
-            {/* Time */}
             <div className="space-y-2">
-              <Label className="text-sm font-medium text-[#1A202C]">Preferred Time</Label>
-              <div className="relative">
-                <Input
-                  type="time"
-                  value={time}
-                  onChange={(e) => setTime(e.target.value)}
-                  className="h-12 bg-[#F3F7FB] border-[#D6E3F0] rounded-xl text-[#1A202C]"
-                  required
-                />
-                <Clock className="absolute right-3 top-1/2 -translate-y-1/2 w-5 h-5 text-[#5A6B7A] pointer-events-none" />
-              </div>
+              <Label className="text-sm font-medium text-[#1A202C]">Available time</Label>
+              <p className="text-xs text-[#5A6B7A] mb-1">Slots follow each vet’s published hours (default 9–5, every 30 min).</p>
+              {loadingSlots ? (
+                <p className="text-sm text-[#5A6B7A] py-2">Loading open slots…</p>
+              ) : !date ? (
+                <p className="text-sm text-[#5A6B7A] py-2">Pick a date to see open times.</p>
+              ) : !slots.length ? (
+                <p className="text-sm text-amber-700 py-2">No open slots that day. Try another date.</p>
+              ) : (
+                <div className="flex flex-wrap gap-2 max-h-48 overflow-y-auto p-1">
+                  {slots.map((slot) => (
+                    <button
+                      key={slot}
+                      type="button"
+                      onClick={() => setSelectedTime(slot)}
+                      className={`px-3 py-2 rounded-xl text-sm font-medium border transition-colors ${
+                        selectedTime === slot
+                          ? 'bg-[#2B6CB0] text-white border-[#2B6CB0]'
+                          : 'bg-[#F3F7FB] border-[#D6E3F0] text-[#1A202C] hover:border-[#2B6CB0]'
+                      }`}
+                    >
+                      <Clock className="w-3.5 h-3.5 inline mr-1 opacity-80" />
+                      {slot}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
 
-          {/* Notes */}
           <div className="space-y-2 mt-6">
-            <Label className="text-sm font-medium text-[#1A202C]">Clinical Notes & Symptoms</Label>
+            <Label className="text-sm font-medium text-[#1A202C]">Notes for the clinic (optional)</Label>
             <textarea
               value={notes}
               onChange={(e) => setNotes(e.target.value)}
-              placeholder="Describe any symptoms or specific requests for the veterinarian..."
-              className="w-full h-32 bg-[#F3F7FB] border border-[#D6E3F0] rounded-xl p-3 text-[#1A202C] placeholder:text-[#5A6B7A]/50 focus:border-[#2B6CB0] focus:ring-[#2B6CB0] resize-none"
+              placeholder="Symptoms, medications, or special handling…"
+              className="w-full h-28 bg-[#F3F7FB] border border-[#D6E3F0] rounded-xl p-3 text-[#1A202C] placeholder:text-[#5A6B7A]/50 focus:border-[#2B6CB0] focus:ring-[#2B6CB0] resize-none"
             />
           </div>
 
-          {/* Action Buttons */}
           <div className="flex items-center justify-end gap-3 mt-6 pt-6 border-t border-[#D6E3F0]">
             <Button
               type="button"
@@ -240,37 +329,36 @@ export default function AddAppointmentPage({ onNavigate }: AddAppointmentPagePro
             </Button>
             <Button
               type="submit"
-              disabled={isSubmitting}
+              disabled={isSubmitting || !selectedTime}
               className="h-12 px-8 bg-[#2B6CB0] hover:bg-[#1e4e8b] text-white rounded-xl"
             >
-              {isSubmitting ? 'Saving...' : 'Save Appointment'}
+              {isSubmitting ? 'Booking…' : 'Book appointment'}
             </Button>
           </div>
         </div>
       </form>
 
-      {/* Info Cards */}
       <div className="info-cards grid grid-cols-1 sm:grid-cols-3 gap-4">
         <div className="info-card bg-white rounded-[14px] p-5 shadow-[0_4px_12px_rgba(30,60,90,0.06)]">
           <div className="w-10 h-10 bg-[#EAF2FF] rounded-xl flex items-center justify-center mb-3">
             <Shield className="w-5 h-5 text-[#2B6CB0]" />
           </div>
-          <h4 className="font-semibold text-[#1A202C] mb-1">Clinical Standard</h4>
-          <p className="text-sm text-[#5A6B7A]">All appointments follow AAHA accredited protocols.</p>
+          <h4 className="font-semibold text-[#1A202C] mb-1">Real workflow</h4>
+          <p className="text-sm text-[#5A6B7A]">Requests are stored as Pending until your vet accepts or proposes a new time.</p>
         </div>
         <div className="info-card bg-white rounded-[14px] p-5 shadow-[0_4px_12px_rgba(30,60,90,0.06)]">
           <div className="w-10 h-10 bg-[#EAF2FF] rounded-xl flex items-center justify-center mb-3">
             <RefreshCw className="w-5 h-5 text-[#2B6CB0]" />
           </div>
-          <h4 className="font-semibold text-[#1A202C] mb-1">24h Rescheduling</h4>
-          <p className="text-sm text-[#5A6B7A]">Changes can be made up to 24 hours before.</p>
+          <h4 className="font-semibold text-[#1A202C] mb-1">No double booking</h4>
+          <p className="text-sm text-[#5A6B7A]">Confirmed and pending slots are removed from the picker for everyone else.</p>
         </div>
         <div className="info-card bg-white rounded-[14px] p-5 shadow-[0_4px_12px_rgba(30,60,90,0.06)]">
           <div className="w-10 h-10 bg-[#EAF2FF] rounded-xl flex items-center justify-center mb-3">
             <FileText className="w-5 h-5 text-[#2B6CB0]" />
           </div>
-          <h4 className="font-semibold text-[#1A202C] mb-1">Auto-Sync</h4>
-          <p className="text-sm text-[#5A6B7A]">Appointments sync with your calendar automatically.</p>
+          <h4 className="font-semibold text-[#1A202C] mb-1">Notifications</h4>
+          <p className="text-sm text-[#5A6B7A]">You and your vet get in-app alerts when status changes.</p>
         </div>
       </div>
     </div>

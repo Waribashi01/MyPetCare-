@@ -109,10 +109,15 @@ export function appointmentFromApi(o: Record<string, unknown>): Appointment {
     id: String(o.id),
     petId: String(o.petId),
     petName: String(o.petName),
+    vetId: o.vetId != null ? String(o.vetId) : undefined,
+    vetName: o.vetName != null ? String(o.vetName) : undefined,
     reason: String(o.reason),
     date: d(o.date),
     time: String(o.time),
+    proposedDate: o.proposedDate != null ? d(o.proposedDate) : undefined,
+    proposedTime: o.proposedTime != null ? String(o.proposedTime) : undefined,
     notes: o.notes ? String(o.notes) : undefined,
+    vetNotes: o.vetNotes != null ? String(o.vetNotes) : undefined,
     status: o.status as Appointment["status"],
   }
 }

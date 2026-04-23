@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { ViewType, Appointment, Pet } from '@/types';
+import type { ViewType, Appointment, Pet, AppointmentStatus } from '@/types';
 import { apiJson } from '@/lib/api';
 import { appointmentFromApi, petFromApi } from '@/lib/models';
 import { toast } from 'sonner';
-import { Plus, Calendar, ChevronLeft, ChevronRight, Clock, CheckCircle2, CalendarDays } from 'lucide-react';
+import { Plus, Calendar, ChevronLeft, ChevronRight, Clock, CheckCircle2, CalendarDays, Trash2 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { Badge } from '@/components/ui/badge';
 import { gsap } from 'gsap';
 import { ScrollTrigger } from 'gsap/ScrollTrigger';
 
@@ -12,6 +13,25 @@ gsap.registerPlugin(ScrollTrigger);
 
 interface SchedulePageProps {
   onNavigate: (view: ViewType) => void;
+}
+
+function statusBadgeClass(status: AppointmentStatus) {
+  switch (status) {
+    case 'Pending':
+      return 'bg-amber-100 text-amber-800 border-amber-200';
+    case 'Confirmed':
+      return 'bg-emerald-100 text-emerald-800 border-emerald-200';
+    case 'Rejected':
+      return 'bg-red-100 text-red-800 border-red-200';
+    case 'Rescheduled':
+      return 'bg-violet-100 text-violet-800 border-violet-200';
+    case 'Completed':
+      return 'bg-slate-100 text-slate-800 border-slate-200';
+    case 'Missed':
+      return 'bg-orange-100 text-orange-900 border-orange-200';
+    default:
+      return 'bg-[#F3F7FB] text-[#5A6B7A] border-[#D6E3F0]';
+  }
 }
 
 export default function SchedulePage({ onNavigate }: SchedulePageProps) {
@@ -111,8 +131,31 @@ export default function SchedulePage({ onNavigate }: SchedulePageProps) {
   const isCurrentMonth = currentDate.getMonth() === new Date().getMonth();
 
   const totalAppointments = appointments.length;
-  const completedAppointments = appointments.filter(a => a.status === 'Completed').length;
-  const missedAppointments = appointments.filter(a => a.status === 'Cancelled').length;
+  const completedAppointments = appointments.filter((a) => a.status === 'Completed').length;
+  const missedOrClosed = appointments.filter((a) => a.status === 'Missed' || a.status === 'Rejected').length;
+
+  const cancelPending = async (id: string) => {
+    try {
+      await apiJson(`/api/appointments/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      toast.success('Booking cancelled');
+      await load();
+    } catch (e) {
+      toast.error('Could not cancel', { description: String(e) });
+    }
+  };
+
+  const respondReschedule = async (id: string, accept: boolean) => {
+    try {
+      await apiJson(`/api/appointments/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ acceptProposed: accept }),
+      });
+      toast.success(accept ? 'New time confirmed' : 'You declined the new time');
+      await load();
+    } catch (e) {
+      toast.error('Could not update', { description: String(e) });
+    }
+  };
 
   return (
     <div ref={sectionRef} className="space-y-6">
@@ -122,12 +165,12 @@ export default function SchedulePage({ onNavigate }: SchedulePageProps) {
           <h1 className="text-2xl font-semibold text-[#1A202C] mb-1">Schedule</h1>
           <p className="text-[#5A6B7A]">Manage upcoming clinical appointments and wellness routines.</p>
         </div>
-        <Button 
+        <Button
           onClick={() => onNavigate('add-appointment')}
           className="bg-[#2B6CB0] hover:bg-[#1e4e8b] text-white rounded-xl"
         >
           <Plus className="w-4 h-4 mr-2" />
-          Add Schedule
+          Book appointment
         </Button>
       </div>
 
@@ -228,38 +271,39 @@ export default function SchedulePage({ onNavigate }: SchedulePageProps) {
           <div className="flex items-center justify-between mb-4">
             <h2 className="text-lg font-semibold text-[#1A202C]">Upcoming Tasks</h2>
             <span className="px-2 py-1 bg-[#F3F7FB] rounded-full text-xs font-medium text-[#5A6B7A]">
-              {appointments.filter(a => a.status === 'Scheduled').length} Pending
+              {appointments.filter((a) => a.status === 'Pending').length} Awaiting vet
             </span>
           </div>
 
           <div className="space-y-3">
             {appointments.map((appointment) => (
-              <div 
+              <div
                 key={appointment.id}
                 className="task-card bg-white rounded-[14px] p-4 shadow-[0_4px_12px_rgba(30,60,90,0.06)]"
               >
                 <div className="flex items-start gap-3">
                   <div className="w-10 h-10 rounded-full overflow-hidden flex-shrink-0">
-                    <img 
-                      src={pets.find(p => p.id === appointment.petId)?.photo || `https://api.dicebear.com/7.x/avataaars/svg?seed=${encodeURIComponent(appointment.petName)}`}
+                    <img
+                      src={
+                        pets.find((p) => p.id === appointment.petId)?.photo ||
+                        `https://api.dicebear.com/7.x/avataaars/svg?seed=${encodeURIComponent(appointment.petName)}`
+                      }
                       alt={appointment.petName}
                       className="w-full h-full object-cover"
                     />
                   </div>
                   <div className="flex-1 min-w-0">
-                    <div className="flex items-center gap-2 mb-1">
+                    <div className="flex flex-wrap items-center gap-2 mb-1">
                       <h4 className="font-semibold text-[#1A202C] truncate">{appointment.petName}</h4>
-                      <span className={`px-2 py-0.5 rounded-full text-xs font-medium ${
-                        appointment.reason.includes('Vaccination') ? 'bg-red-100 text-red-600' :
-                        appointment.reason.includes('Dental') ? 'bg-blue-100 text-blue-600' :
-                        'bg-amber-100 text-amber-600'
-                      }`}>
-                        {appointment.reason.includes('Vaccination') ? 'URGENT' :
-                         appointment.reason.includes('Dental') ? 'ROUTINE' : 'CHECKUP'}
-                      </span>
+                      <Badge variant="outline" className={`text-xs font-medium border ${statusBadgeClass(appointment.status)}`}>
+                        {appointment.status}
+                      </Badge>
                     </div>
                     <p className="text-sm text-[#5A6B7A] truncate">{appointment.reason}</p>
-                    <div className="flex items-center gap-3 mt-2 text-sm text-[#5A6B7A]">
+                    {appointment.vetName && (
+                      <p className="text-xs text-[#2B6CB0] mt-0.5">Vet: {appointment.vetName}</p>
+                    )}
+                    <div className="flex flex-wrap items-center gap-3 mt-2 text-sm text-[#5A6B7A]">
                       <span className="flex items-center gap-1">
                         <CalendarDays className="w-3 h-3" />
                         {new Date(appointment.date).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}
@@ -269,6 +313,57 @@ export default function SchedulePage({ onNavigate }: SchedulePageProps) {
                         {appointment.time}
                       </span>
                     </div>
+                    {appointment.status === 'Confirmed' && (
+                      <p className="text-xs text-[#5A6B7A] mt-2">
+                        Confirmed visit — arrive on time. Vet notes after the visit may appear below.
+                      </p>
+                    )}
+                    {appointment.vetNotes && (appointment.status === 'Completed' || appointment.status === 'Missed') && (
+                      <p className="text-xs text-[#1A202C] mt-2 bg-[#F3F7FB] rounded-lg p-2">
+                        <span className="font-medium">Clinic notes: </span>
+                        {appointment.vetNotes}
+                      </p>
+                    )}
+                    {appointment.status === 'Rescheduled' && appointment.proposedDate && appointment.proposedTime && (
+                      <div className="mt-3 p-3 rounded-xl bg-violet-50 border border-violet-100">
+                        <p className="text-sm text-[#1A202C] font-medium mb-1">Vet suggested a new time</p>
+                        <p className="text-xs text-[#5A6B7A] mb-2">
+                          {new Date(appointment.proposedDate).toLocaleDateString('en-US', {
+                            weekday: 'short',
+                            month: 'short',
+                            day: 'numeric',
+                          })}{' '}
+                          at {appointment.proposedTime}
+                        </p>
+                        <div className="flex flex-wrap gap-2">
+                          <Button
+                            type="button"
+                            size="sm"
+                            className="bg-[#2B6CB0] text-white"
+                            onClick={() => respondReschedule(appointment.id, true)}
+                          >
+                            Accept new time
+                          </Button>
+                          <Button type="button" size="sm" variant="outline" onClick={() => respondReschedule(appointment.id, false)}>
+                            Decline
+                          </Button>
+                        </div>
+                      </div>
+                    )}
+                    {appointment.status === 'Pending' && (
+                      <div className="mt-3 flex flex-wrap gap-2">
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="text-red-600 border-red-200"
+                          onClick={() => cancelPending(appointment.id)}
+                        >
+                          <Trash2 className="w-3.5 h-3.5 mr-1" />
+                          Cancel request
+                        </Button>
+                      </div>
+                    )}
                   </div>
                 </div>
               </div>
@@ -316,8 +411,8 @@ export default function SchedulePage({ onNavigate }: SchedulePageProps) {
               </svg>
             </div>
             <div>
-              <p className="text-xs text-[#5A6B7A] uppercase">Missed/Rescheduled</p>
-              <p className="text-2xl font-bold text-[#1A202C]">{missedAppointments}</p>
+              <p className="text-xs text-[#5A6B7A] uppercase">Missed / declined</p>
+              <p className="text-2xl font-bold text-[#1A202C]">{missedOrClosed}</p>
             </div>
           </div>
         </div>

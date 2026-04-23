@@ -24,6 +24,14 @@ import {
 } from '@/components/ui/table';
 import { Badge } from '@/components/ui/badge';
 import {
+  Dialog,
+  DialogContent,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import {
   Activity,
   Calendar,
   Camera,
@@ -56,6 +64,7 @@ interface Overview {
   upcomingVaccinations: number;
   pendingCheckups: number;
   recentMedicalUpdates: number;
+  pendingBookingRequests?: number;
 }
 
 interface HealthRec {
@@ -87,11 +96,19 @@ interface VetNoteRow {
 
 interface ApptRow {
   id: string;
+  petId?: string;
   petName: string;
+  ownerName: string;
+  ownerEmail: string;
   reason: string;
   date: string;
   time: string;
+  proposedDate?: string;
+  proposedTime?: string;
+  notes?: string;
+  vetNotes?: string;
   status: string;
+  vetUserId?: string;
 }
 
 interface VetPortalPageProps {
@@ -115,6 +132,16 @@ export default function VetPortalPage({ currentView, onNavigate, searchQuery }: 
   const [noteBody, setNoteBody] = useState('');
   const [noteKind, setNoteKind] = useState('observation');
   const [vaxRemarks, setVaxRemarks] = useState<Record<string, string>>({});
+  const [apptTab, setApptTab] = useState<'queue' | 'day' | 'all' | 'hours'>('queue');
+  const [dayPick, setDayPick] = useState(() => new Date().toISOString().slice(0, 10));
+  const [hoursDraft, setHoursDraft] = useState({ dayStart: '09:00', dayEnd: '17:00', slotMinutes: 30 });
+  const [resOpen, setResOpen] = useState<ApptRow | null>(null);
+  const [resDate, setResDate] = useState('');
+  const [resSlots, setResSlots] = useState<string[]>([]);
+  const [resTime, setResTime] = useState('');
+  const [resLoading, setResLoading] = useState(false);
+  const [outcomeOpen, setOutcomeOpen] = useState<{ row: ApptRow; kind: 'complete' | 'missed' } | null>(null);
+  const [outcomeNotes, setOutcomeNotes] = useState('');
 
   const loadPets = useCallback(async () => {
     const q = searchQuery.trim();
@@ -169,8 +196,22 @@ export default function VetPortalPage({ currentView, onNavigate, searchQuery }: 
           if (!cancelled) setNotes([]);
         }
         if (currentView === 'vet-appointments') {
-          const a = await apiJson<ApptRow[]>('/api/vet/appointments');
-          if (!cancelled) setAppts(Array.isArray(a) ? a : []);
+          const [a, bs] = await Promise.all([
+            apiJson<ApptRow[]>('/api/vet/appointments'),
+            apiJson<{ dayStart: string; dayEnd: string; slotMinutes: number }>('/api/vet/booking-settings').catch(
+              () => null,
+            ),
+          ]);
+          if (!cancelled) {
+            setAppts(Array.isArray(a) ? a : []);
+            if (bs) {
+              setHoursDraft({
+                dayStart: bs.dayStart,
+                dayEnd: bs.dayEnd,
+                slotMinutes: bs.slotMinutes,
+              });
+            }
+          }
         }
       } catch (e) {
         if (!cancelled && !isVetAccessDenied(e)) {
@@ -195,6 +236,115 @@ export default function VetPortalPage({ currentView, onNavigate, searchQuery }: 
   }, [pets, focusPetId]);
 
   const focusPet = useMemo(() => pets.find((p) => p.id === focusPetId), [pets, focusPetId]);
+
+  const pendingAppts = useMemo(() => appts.filter((a) => a.status === 'Pending'), [appts]);
+  const dayAppts = useMemo(
+    () => appts.filter((a) => String(a.date).slice(0, 10) === dayPick),
+    [appts, dayPick],
+  );
+
+  const reloadAppts = useCallback(async () => {
+    const a = await apiJson<ApptRow[]>('/api/vet/appointments');
+    setAppts(Array.isArray(a) ? a : []);
+  }, []);
+
+  const afterApptChange = useCallback(
+    async (msg: string) => {
+      toast.success(msg);
+      await reloadAppts();
+      await refreshOverview();
+    },
+    [reloadAppts, refreshOverview],
+  );
+
+  const loadResSlotsFor = useCallback(async (d: string) => {
+    setResLoading(true);
+    try {
+      const me = await apiJson<{ user: { id: string } }>('/api/auth/me');
+      const r = await apiJson<{ slots: string[] }>(
+        `/api/vets/${encodeURIComponent(me.user.id)}/slots?date=${encodeURIComponent(d)}`,
+      );
+      setResSlots(Array.isArray(r.slots) ? r.slots : []);
+    } catch (e) {
+      if (!isVetAccessDenied(e)) toast.error('Could not load slots', { description: String(e) });
+      setResSlots([]);
+    } finally {
+      setResLoading(false);
+    }
+  }, []);
+
+  const openReschedule = (row: ApptRow) => {
+    setResOpen(row);
+    const d = String(row.date).slice(0, 10);
+    setResDate(d);
+    setResTime('');
+    void loadResSlotsFor(d);
+  };
+
+  const patchAppt = async (id: string, body: Record<string, unknown>) => {
+    await apiJson(`/api/vet/appointments/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    });
+  };
+
+  const handleAcceptAppt = async (id: string) => {
+    try {
+      await patchAppt(id, { action: 'accept' });
+      await afterApptChange('Booking accepted');
+    } catch (e) {
+      if (!isVetAccessDenied(e)) toast.error('Could not accept', { description: String(e) });
+    }
+  };
+
+  const handleRejectAppt = async (id: string) => {
+    try {
+      await patchAppt(id, { action: 'reject' });
+      await afterApptChange('Request declined');
+    } catch (e) {
+      if (!isVetAccessDenied(e)) toast.error('Could not reject', { description: String(e) });
+    }
+  };
+
+  const submitReschedule = async () => {
+    if (!resOpen || !resDate || !resTime) {
+      toast.error('Pick a date and time');
+      return;
+    }
+    try {
+      await patchAppt(resOpen.id, { action: 'reschedule', proposedDate: resDate, proposedTime: resTime });
+      setResOpen(null);
+      await afterApptChange('New time sent to owner');
+    } catch (e) {
+      if (!isVetAccessDenied(e)) toast.error('Could not reschedule', { description: String(e) });
+    }
+  };
+
+  const submitOutcome = async () => {
+    if (!outcomeOpen) return;
+    const action = outcomeOpen.kind === 'complete' ? 'complete' : 'missed';
+    const notes = outcomeNotes.trim() || undefined;
+    try {
+      await patchAppt(outcomeOpen.row.id, { action, vetNotes: notes });
+      setOutcomeOpen(null);
+      setOutcomeNotes('');
+      await afterApptChange(outcomeOpen.kind === 'complete' ? 'Marked complete' : 'Marked missed');
+    } catch (e) {
+      if (!isVetAccessDenied(e)) toast.error('Could not update', { description: String(e) });
+    }
+  };
+
+  const saveBookingHours = async () => {
+    try {
+      await apiJson('/api/vet/booking-settings', {
+        method: 'PATCH',
+        body: JSON.stringify(hoursDraft),
+      });
+      toast.success('Booking hours saved');
+    } catch (e) {
+      if (!isVetAccessDenied(e)) toast.error('Save failed', { description: String(e) });
+    }
+  };
 
   const setFocus = (id: string) => {
     setFocusPetId(id);
@@ -261,7 +411,7 @@ export default function VetPortalPage({ currentView, onNavigate, searchQuery }: 
           <h1 className="text-2xl font-semibold text-[#0f172a]">Practice overview</h1>
           <p className="text-[#64748b] mt-1">Assigned pets and time-sensitive care items.</p>
         </div>
-        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-5 gap-4">
           <SummaryCard
             icon={<HeartPulse className="w-5 h-5" />}
             label="Assigned pets"
@@ -279,6 +429,12 @@ export default function VetPortalPage({ currentView, onNavigate, searchQuery }: 
             label="Pending checkups"
             value={overview?.pendingCheckups ?? 0}
             accent="from-[#fffbeb] to-white border-[#fcd34d]"
+          />
+          <SummaryCard
+            icon={<ClipboardList className="w-5 h-5" />}
+            label="Booking requests"
+            value={overview?.pendingBookingRequests ?? 0}
+            accent="from-[#fef3c7] to-white border-[#fcd34d]"
           />
           <SummaryCard
             icon={<Activity className="w-5 h-5" />}
@@ -672,46 +828,327 @@ export default function VetPortalPage({ currentView, onNavigate, searchQuery }: 
   }
 
   if (currentView === 'vet-appointments') {
-    return (
-      <div className="space-y-6">
-        <div>
-          <h1 className="text-2xl font-semibold text-[#0f172a]">Appointments</h1>
-          <p className="text-[#64748b] mt-1">Scheduled visits for pets shared with you.</p>
-        </div>
-        <Card className="border-[#C8E6D0]">
-          <CardContent className="p-0 overflow-x-auto">
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead>Pet</TableHead>
-                  <TableHead>Reason</TableHead>
-                  <TableHead>Date</TableHead>
-                  <TableHead>Time</TableHead>
-                  <TableHead>Status</TableHead>
+    const statusClass = (s: string) => {
+      switch (s) {
+        case 'Pending':
+          return 'bg-amber-50 text-amber-900 border-amber-200';
+        case 'Confirmed':
+          return 'bg-emerald-50 text-emerald-900 border-emerald-200';
+        case 'Rejected':
+          return 'bg-red-50 text-red-900 border-red-200';
+        case 'Rescheduled':
+          return 'bg-violet-50 text-violet-900 border-violet-200';
+        case 'Completed':
+          return 'bg-slate-50 text-slate-800 border-slate-200';
+        case 'Missed':
+          return 'bg-orange-50 text-orange-950 border-orange-200';
+        default:
+          return 'bg-[#f8fafc] text-[#64748b] border-[#e2e8f0]';
+      }
+    };
+
+    const renderApptTable = (rows: ApptRow[], emptyMsg: string) => (
+      <Card className="border-[#C8E6D0]">
+        <CardContent className="p-0 overflow-x-auto">
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>Pet</TableHead>
+                <TableHead>Owner</TableHead>
+                <TableHead>Reason</TableHead>
+                <TableHead>When</TableHead>
+                <TableHead>Status</TableHead>
+                <TableHead className="text-right">Actions</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {rows.map((a) => (
+                <TableRow key={a.id}>
+                  <TableCell className="font-medium">{a.petName}</TableCell>
+                  <TableCell className="text-sm text-[#64748b]">
+                    <div>{a.ownerName || '—'}</div>
+                    {a.ownerEmail ? <div className="text-xs">{a.ownerEmail}</div> : null}
+                  </TableCell>
+                  <TableCell className="max-w-[200px]">
+                    <span className="line-clamp-2 text-sm">{a.reason}</span>
+                    {a.vetNotes && (a.status === 'Completed' || a.status === 'Missed') ? (
+                      <p className="text-xs text-[#64748b] mt-1">Notes: {a.vetNotes}</p>
+                    ) : null}
+                  </TableCell>
+                  <TableCell className="whitespace-nowrap text-sm">
+                    {a.date} {a.time}
+                    {a.status === 'Rescheduled' && a.proposedDate && a.proposedTime ? (
+                      <div className="text-xs text-violet-700 mt-1">
+                        Proposed: {a.proposedDate} {a.proposedTime}
+                      </div>
+                    ) : null}
+                  </TableCell>
+                  <TableCell>
+                    <Badge variant="outline" className={`${statusClass(a.status)} font-normal`}>
+                      {a.status}
+                    </Badge>
+                  </TableCell>
+                  <TableCell className="text-right">
+                    <div className="flex flex-wrap justify-end gap-1">
+                      {a.status === 'Pending' ? (
+                        <>
+                          <Button type="button" size="sm" className="bg-[#0d9488]" onClick={() => handleAcceptAppt(a.id)}>
+                            Accept
+                          </Button>
+                          <Button type="button" size="sm" variant="outline" onClick={() => handleRejectAppt(a.id)}>
+                            Reject
+                          </Button>
+                          <Button type="button" size="sm" variant="secondary" onClick={() => openReschedule(a)}>
+                            New time
+                          </Button>
+                        </>
+                      ) : null}
+                      {a.status === 'Confirmed' ? (
+                        <>
+                          <Button type="button" size="sm" variant="secondary" onClick={() => openReschedule(a)}>
+                            Suggest time
+                          </Button>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            onClick={() => {
+                              setOutcomeNotes('');
+                              setOutcomeOpen({ row: a, kind: 'complete' });
+                            }}
+                          >
+                            Complete
+                          </Button>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            className="text-orange-800 border-orange-200"
+                            onClick={() => {
+                              setOutcomeNotes('');
+                              setOutcomeOpen({ row: a, kind: 'missed' });
+                            }}
+                          >
+                            Missed
+                          </Button>
+                        </>
+                      ) : null}
+                    </div>
+                  </TableCell>
                 </TableRow>
-              </TableHeader>
-              <TableBody>
-                {appts.map((a) => (
-                  <TableRow key={a.id}>
-                    <TableCell className="font-medium">{a.petName}</TableCell>
-                    <TableCell>{a.reason}</TableCell>
-                    <TableCell>{a.date}</TableCell>
-                    <TableCell>{a.time}</TableCell>
-                    <TableCell>{a.status}</TableCell>
-                  </TableRow>
-                ))}
-                {!appts.length && (
-                  <TableRow>
-                    <TableCell colSpan={5} className="text-center text-[#64748b] py-10">
-                      No appointments for assigned pets.
-                    </TableCell>
-                  </TableRow>
-                )}
-              </TableBody>
-            </Table>
-          </CardContent>
-        </Card>
-      </div>
+              ))}
+              {!rows.length && (
+                <TableRow>
+                  <TableCell colSpan={6} className="text-center text-[#64748b] py-10">
+                    {emptyMsg}
+                  </TableCell>
+                </TableRow>
+              )}
+            </TableBody>
+          </Table>
+        </CardContent>
+      </Card>
+    );
+
+    return (
+      <>
+        <div className="space-y-6">
+          <div>
+            <h1 className="text-2xl font-semibold text-[#0f172a]">Appointments</h1>
+            <p className="text-[#64748b] mt-1">
+              Manage booking requests, your day, and published hours. Owners are notified when you accept, decline, or
+              propose a new slot.
+            </p>
+          </div>
+
+          <Tabs value={apptTab} onValueChange={(v) => setApptTab(v as typeof apptTab)}>
+            <TabsList className="flex flex-wrap h-auto gap-1 bg-[#ecfdf5] p-1 rounded-xl">
+              <TabsTrigger value="queue" className="rounded-lg data-[state=active]:bg-white">
+                Pending ({pendingAppts.length})
+              </TabsTrigger>
+              <TabsTrigger value="day" className="rounded-lg data-[state=active]:bg-white">
+                Day view
+              </TabsTrigger>
+              <TabsTrigger value="all" className="rounded-lg data-[state=active]:bg-white">
+                All
+              </TabsTrigger>
+              <TabsTrigger value="hours" className="rounded-lg data-[state=active]:bg-white">
+                Slot grid
+              </TabsTrigger>
+            </TabsList>
+
+            <TabsContent value="queue" className="mt-4 space-y-3">
+              {renderApptTable(
+                pendingAppts,
+                'No pending requests. When an owner books you, it will appear here.',
+              )}
+            </TabsContent>
+
+            <TabsContent value="day" className="mt-4 space-y-3">
+              <div className="flex flex-wrap items-end gap-3">
+                <div className="space-y-1">
+                  <Label>Schedule date</Label>
+                  <Input
+                    type="date"
+                    value={dayPick}
+                    onChange={(e) => setDayPick(e.target.value)}
+                    className="w-auto rounded-xl"
+                  />
+                </div>
+              </div>
+              {renderApptTable(dayAppts, 'Nothing on this day.')}
+            </TabsContent>
+
+            <TabsContent value="all" className="mt-4">
+              {renderApptTable(appts, 'No appointments yet.')}
+            </TabsContent>
+
+            <TabsContent value="hours" className="mt-4 space-y-4">
+              <Card className="border-[#C8E6D0]">
+                <CardHeader>
+                  <CardTitle className="text-lg">Public availability</CardTitle>
+                  <CardDescription>
+                    Slots shown to pet owners (default 09:00–17:00, every 30 minutes). End time is exclusive of a
+                    partial slot.
+                  </CardDescription>
+                </CardHeader>
+                <CardContent className="grid sm:grid-cols-3 gap-4">
+                  <div className="space-y-1">
+                    <Label>Day starts</Label>
+                    <Input
+                      type="time"
+                      value={hoursDraft.dayStart}
+                      onChange={(e) => setHoursDraft((d) => ({ ...d, dayStart: e.target.value }))}
+                      className="rounded-xl"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <Label>Day ends</Label>
+                    <Input
+                      type="time"
+                      value={hoursDraft.dayEnd}
+                      onChange={(e) => setHoursDraft((d) => ({ ...d, dayEnd: e.target.value }))}
+                      className="rounded-xl"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <Label>Slot length (minutes)</Label>
+                    <Input
+                      type="number"
+                      min={15}
+                      max={120}
+                      step={5}
+                      value={hoursDraft.slotMinutes}
+                      onChange={(e) =>
+                        setHoursDraft((d) => ({ ...d, slotMinutes: Number(e.target.value) || d.slotMinutes }))
+                      }
+                      className="rounded-xl"
+                    />
+                  </div>
+                  <div className="sm:col-span-3">
+                    <Button type="button" className="bg-[#0d9488]" onClick={() => void saveBookingHours()}>
+                      Save hours
+                    </Button>
+                  </div>
+                </CardContent>
+              </Card>
+            </TabsContent>
+          </Tabs>
+        </div>
+
+        <Dialog open={!!resOpen} onOpenChange={(o) => !o && setResOpen(null)}>
+          <DialogContent className="sm:max-w-md rounded-2xl">
+            <DialogHeader>
+              <DialogTitle>Suggest a new time</DialogTitle>
+            </DialogHeader>
+            {resOpen ? (
+              <div className="space-y-3 text-sm text-[#64748b]">
+                <p>
+                  {resOpen.petName} — current request {resOpen.date} {resOpen.time}
+                </p>
+                <div className="space-y-1">
+                  <Label>Date</Label>
+                  <Input
+                    type="date"
+                    value={resDate}
+                    onChange={(e) => {
+                      const v = e.target.value;
+                      setResDate(v);
+                      setResTime('');
+                      void loadResSlotsFor(v);
+                    }}
+                    className="rounded-xl"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <Label>Open slots</Label>
+                  {resLoading ? (
+                    <p>Loading…</p>
+                  ) : !resSlots.length ? (
+                    <p className="text-amber-800">No free slots that day.</p>
+                  ) : (
+                    <div className="flex flex-wrap gap-2 max-h-40 overflow-y-auto p-1">
+                      {resSlots.map((s) => (
+                        <button
+                          key={s}
+                          type="button"
+                          onClick={() => setResTime(s)}
+                          className={`px-2 py-1 rounded-lg text-xs border ${
+                            resTime === s ? 'bg-[#0d9488] text-white border-[#0d9488]' : 'bg-white border-[#e2e8f0]'
+                          }`}
+                        >
+                          {s}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            ) : null}
+            <DialogFooter className="gap-2 sm:gap-0">
+              <Button type="button" variant="outline" onClick={() => setResOpen(null)}>
+                Close
+              </Button>
+              <Button type="button" className="bg-[#0d9488]" onClick={() => void submitReschedule()}>
+                Send to owner
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+
+        <Dialog open={!!outcomeOpen} onOpenChange={(o) => !o && setOutcomeOpen(null)}>
+          <DialogContent className="sm:max-w-md rounded-2xl">
+            <DialogHeader>
+              <DialogTitle>{outcomeOpen?.kind === 'complete' ? 'Mark visit complete' : 'Mark as missed'}</DialogTitle>
+            </DialogHeader>
+            {outcomeOpen ? (
+              <div className="space-y-2 text-sm text-[#64748b]">
+                <p>
+                  {outcomeOpen.row.petName} — {outcomeOpen.row.date} {outcomeOpen.row.time}
+                </p>
+                <div className="space-y-1">
+                  <Label>Post-visit notes (optional)</Label>
+                  <Textarea
+                    value={outcomeNotes}
+                    onChange={(e) => setOutcomeNotes(e.target.value)}
+                    rows={4}
+                    className="rounded-xl"
+                    placeholder="Follow-up, home care, prescriptions…"
+                  />
+                </div>
+              </div>
+            ) : null}
+            <DialogFooter className="gap-2 sm:gap-0">
+              <Button type="button" variant="outline" onClick={() => setOutcomeOpen(null)}>
+                Cancel
+              </Button>
+              <Button type="button" className="bg-[#0d9488]" onClick={() => void submitOutcome()}>
+                Save
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      </>
     );
   }
 
